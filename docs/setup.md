@@ -81,7 +81,9 @@ scripts/deploy.sh          # copies the plugin and verifies checksums
 
 **(Kindle)** In KOReader: ☰ → Exit → **Restart KOReader**. The dashboard opens by itself in landscape. Then `scripts/screenshot.sh` shows you the Kindle's screen.
 
-To save battery, stop KOReader's SSH server when you don't need it. With **Turn Wi-Fi off between updates** (default), the dashboard keeps Wi-Fi off except during updates, but leaves it on while SSH runs.
+To save battery, stop KOReader's SSH server when you don't need it. With **Turn Wi-Fi off between updates** (default), the dashboard keeps Wi-Fi off except during updates, but leaves it on while SSH runs. For days on a charge, turn on **Sleep** in the gear menu (see the README).
+
+**Is the clock a minute off?** If you ever set the Kindle's time by hand, it may have invented a time zone such as `GMT+05:29`. Run `scripts/set-timezone.sh` (it uses your computer's UTC offset; or pass one, e.g. `+05:30`), then restart KOReader.
 
 ## Reference: this repo's device log (7 Dec 2026)
 

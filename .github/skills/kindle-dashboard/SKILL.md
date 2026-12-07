@@ -1,6 +1,6 @@
 ---
 name: kindle-dashboard
-description: Use for any work on this Kindle e-ink dashboard (KOReader plugin). Covers setting up or jailbreaking a Kindle, installing KOReader, SSH setup, deploying, adding or changing tabs/widgets/data sources, the Hindu calendar (panchang) and Indian holidays, stocks and weather, battery and refresh tuning, debugging crashes or blank screens on the device, and preparing a public release.
+description: Use for any work on this Kindle e-ink dashboard (KOReader plugin). Covers setting up or jailbreaking a Kindle, installing KOReader, SSH setup, deploying and rolling back, adding or changing tabs/widgets/data sources, the Hindu calendar (panchang) and Indian holidays, stocks, weather and air quality, phone editing, sleep mode and battery, clock or time-zone problems, debugging crashes or blank screens on the device, CI, and tagging a release.
 ---
 
 # Kindle Dashboard skill
@@ -22,7 +22,8 @@ Follow `docs/setup.md` in order:
    3. ask the user to switch to "Login with key only";
    4. `scripts/setup-ssh.sh --verify`. It must pass.
 6. **Dashboard:** run `scripts/test-emulator.sh`, then `scripts/deploy.sh`. The user restarts KOReader; then you run `scripts/screenshot.sh` and look at the image.
-7. **Personal defaults (optional):** copy `defaults.example.lua` to `defaults.lua` (git-ignored), set the city and stocks, and redeploy.
+7. **Personal defaults (optional):** copy `defaults.example.lua` to `defaults.lua` (git-ignored), set the city, stocks and sleep mode, and redeploy.
+8. **Clock check:** compare the dashboard's clock with a phone. If it's a minute off, run `scripts/set-timezone.sh` and have the user restart KOReader.
 
 If USB is needed and the computer doesn't see the Kindle, suspect a charge-only cable before anything else. `ioreg -p IOUSB` (macOS) or `lsusb` should list an Amazon device (vendor 0x1949).
 
@@ -74,6 +75,11 @@ Here `<ko>` is `.cache/koreader-*/lib/koreader` after one emulator run.
 | Upside down | Gear → Flip screen |
 | Ghosting | A full refresh happens every 30 minutes; tab switches use partial `ui` refreshes |
 | Sleeps or screensaver appears | `setAwake` must run on show and resume; check KOReader's autosuspend settings |
+| Sleep mode doesn't sleep, or sleeps too much | `scripts/kindle-ssh.sh 'cat /tmp/kindledash-naps.log'` lists each nap, early wake and why it stayed awake. While you're connected over SSH it never naps (by design) |
+| Clock is a minute off | The Kindle's time zone is a made-up offset (`cat /var/local/system/tzVar` shows e.g. `GMT+05:29`). Run `scripts/set-timezone.sh [+HH:MM]`, then restart KOReader. `--restore` puts the original back |
+| A sideways clock appears in a corner | The firmware 5.16+ status bar (`JunoStatusBarDriver`) is drawing; the dashboard pauses it while open. Check `cat /tmp/kindledash-statusbar-paused` (KOReader's PID) and `grep State /proc/$(pidof JunoStatusBarDriver)/status` (`T` = paused) |
+| Phone page doesn't load | Phone and Kindle must be on the same Wi-Fi (no guest network or client isolation). Port 8686 is opened with iptables only while editing. Look for `kindledash: phone editing` lines in `crash.log` |
+| A deploy broke something | `scripts/rollback.sh` (swaps back to the previous deploy), restart KOReader, then fix in the emulator |
 
 Useful commands:
 - `scripts/screenshot.sh` shows what the user sees.
@@ -90,6 +96,7 @@ Pipe files with `scripts/kindle-ssh.sh 'cat > /tmp/x.lua' < x.lua`.
 
 - **Biggest cost:** keeping the Kindle awake while the dashboard is open, then Wi-Fi.
 - **Wi-Fi:** power-save mode (`wifi_off`) switches Wi-Fi on only for updates, and leaves it on while KOReader's SSH server runs.
+- **Sleep mode** saves the most: the Kindle is suspended except for about a second per minute. Tune `NIGHT_FROM/TO`, `AWAKE_AFTER_TOUCH` and `NAP_MIN` at the top of `main.lua`. Anything that must keep it awake belongs in `napBlocker()`.
 - **Update intervals:** these constants live at the top of `main.lua`: `WEATHER_EVERY`, `STOCKS_OPEN_EVERY`, `STOCKS_CLOSED_EVERY`, `HOLIDAYS_EVERY`, `QUIET_FROM/TO`, `RETRY_AFTER`. Lengthen them rather than add polling.
 - **Screen refreshes:** the minute tick refreshes only the clock rectangles; a full refresh happens every 30 ticks. Avoid redrawing whole pages on timers.
 - **Panchang:** a month is about 0.2 s on a PW4 and is memoised per day. Don't compute it per paint.
@@ -104,3 +111,10 @@ Pipe files with `scripts/kindle-ssh.sh 'cat > /tmp/x.lua' < x.lua`.
 3. **Check screenshots:** images in `docs/img/` come from the emulator with fixture data and public defaults. Regenerate with `scripts/test-emulator.sh` and copy the PNGs you need.
 4. **Check commit identity:** use the repository owner's public or no-reply email (`git config --local user.email …`). Check with `git log --format='%an <%ae>'`.
 5. **Update docs:** keep `README.md` and `AGENTS.md` current when features or settings change.
+6. **Version and tag:**
+   1. bump `version` in `plugin/kindledash.koplugin/_meta.lua` (semantic versioning) and commit;
+   2. `scripts/release.sh` creates the tag `v<version>` after checking the tree is clean;
+   3. push the commit and the tag. `release.yml` checks the tag matches `_meta.lua`, zips the plugin without `defaults.lua` and publishes the GitHub Release;
+   4. check the Actions tab: CI must pass, and the release must list `kindledash.koplugin.zip`.
+
+   Pushing workflow files needs a token with the **Workflows** permission as well as **Contents**.

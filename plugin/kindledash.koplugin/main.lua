@@ -31,6 +31,7 @@ local LineWidget = require("ui/widget/linewidget")
 local LuaSettings = require("luasettings")
 local Menu = require("ui/widget/menu")
 local OverlapGroup = require("ui/widget/overlapgroup")
+local QRWidget = require("ui/widget/qrwidget")
 local RightContainer = require("ui/widget/container/rightcontainer")
 local TextBoxWidget = require("ui/widget/textboxwidget")
 local TextWidget = require("ui/widget/textwidget")
@@ -46,7 +47,7 @@ local Screen = Device.screen
 
 local BLACK = Blitbuffer.COLOR_BLACK
 local WHITE = Blitbuffer.COLOR_WHITE
-local DARK = Blitbuffer.COLOR_DARK_GRAY
+local DARK = Blitbuffer.COLOR_GRAY_5 -- secondary text: dark enough to read from across a room
 local LIGHT = Blitbuffer.COLOR_LIGHT_GRAY
 local SHADE = Blitbuffer.COLOR_GRAY_E
 
@@ -56,6 +57,15 @@ local STOCKS_CLOSED_EVERY = 6 * 3600 -- otherwise, just enough to learn the next
 local HOLIDAYS_EVERY = 30 * 86400      -- refresh the holiday list monthly
 local RETRY_AFTER = 10 * 60
 local QUIET_FROM, QUIET_TO = 0, 6    -- no weather updates overnight
+local NIGHT_FROM, NIGHT_TO = 23, 6   -- sleep mode: no data updates these hours ("deep": no clock either)
+local AWAKE_AFTER_TOUCH = 120        -- sleep mode: stay awake this long after a touch or a wake-up press
+local NAP_MIN = 15                   -- sleep mode: don't bother napping for less than this
+local SLEEP_MODES = { "off", "naps", "deep" }
+local SLEEP_LABELS = {
+    off = _("Off (always awake)"),
+    naps = _("Between clock updates"),
+    deep = _("Between clock updates, and all night"),
+}
 local MAX_SYMBOLS = 5
 
 local PLUGIN_DIR = debug.getinfo(1, "S").source:match("^@(.*/)") or "./"
@@ -66,6 +76,10 @@ do
     local ok, d = pcall(dofile, PLUGIN_DIR .. "defaults.lua")
     if ok and type(d) == "table" then USER_DEFAULTS = d end
 end
+local VERSION = (function()
+    local ok, meta = pcall(dofile, PLUGIN_DIR .. "_meta.lua")
+    return ok and type(meta) == "table" and meta.version or "dev"
+end)()
 local DEFAULT_SYMBOLS = USER_DEFAULTS.symbols or { "IBM", "GTLB", "SNDK" }
 local DEFAULT_LOCATION = USER_DEFAULTS.location or { name = "Bengaluru", lat = 12.97, lon = 77.59 }
 local CA_FILE = "data/ca-bundle.crt" -- KOReader always runs from its install directory
@@ -78,6 +92,7 @@ local ICON = {
     up = "\u{F0D8}", down = "\u{F0D7}", left = "\u{F053}", right = "\u{F054}", plus = "\u{F067}",
     checked = "\u{F046}", unchecked = "\u{F096}", sunrise = "\u{E34C}", sunset = "\u{E34D}",
     amavasya = "\u{F111}", purnima = "\u{F10C}",
+    leaf = "\u{F06C}", gift = "\u{F06B}", moon = "\u{F186}", humidity = "\u{E373}", wind = "\u{E34B}", raindrop = "\u{E34A}",
     battery = { "\u{F244}", "\u{F243}", "\u{F242}", "\u{F241}", "\u{F240}" },
 }
 
@@ -205,7 +220,7 @@ local function small_button(label, callback, size)
     }
 end
 
-local function caps(label, color) return text(label:upper(), 20, { style = "b", color = color or DARK }) end
+local function caps(label, color) return text(label:upper(), 22, { style = "b", color = color or DARK }) end
 
 -- Intraday price line: points are {t, v}; x spans the trading session.
 local Sparkline = Widget:extend{ width = 0, height = 0, points = nil, t0 = nil, t1 = nil, baseline = nil, thickness = 3 }
@@ -312,6 +327,67 @@ local function ssh_running()
     local p = io.open("/proc/" .. pid .. "/stat", "r")
     if p then p:close(); return true end
     return false
+end
+
+-- Sleep mode: suspend the whole Kindle until its real-time clock wakes it. The e-ink keeps the
+-- dashboard visible meanwhile. Same approach as TRMNL's Kindle client: RTC alarm + "mem" suspend.
+local RTC_DIR = (function()
+    for _, r in ipairs({ "/sys/class/rtc/rtc1", "/sys/class/rtc/rtc0" }) do
+        local f = io.open(r .. "/wakealarm", "r")
+        if f then f:close(); return r end
+    end
+end)()
+
+-- Small rolling log in RAM (tmpfs) for checking sleep behaviour afterwards over SSH.
+local NAP_LOG = "/tmp/kindledash-naps.log"
+local function nap_log(msg)
+    local f = io.open(NAP_LOG, "a")
+    if not f then return end
+    f:write(os.date("%Y-%m-%d %H:%M:%S "), msg, "\n")
+    local size = f:seek("end")
+    f:close()
+    if size and size > 16000 then os.execute("tail -n 100 " .. NAP_LOG .. " > " .. NAP_LOG .. ".tmp && mv " .. NAP_LOG .. ".tmp " .. NAP_LOG) end
+end
+
+local function kernel_nap(seconds)
+    local t0 = os.time()
+    os.execute(string.format("echo 0 > %s/wakealarm && echo +%d > %s/wakealarm && echo mem > /sys/power/state",
+        RTC_DIR, seconds, RTC_DIR))
+    return os.time() - t0
+end
+
+-- Kindle firmware 5.16+ has its own status bar (JunoStatusBarDriver) that redraws its clock straight onto
+-- the screen every minute, on top of KOReader. KOReader only pauses the older one (awesome), so the
+-- dashboard pauses this one while open. The flag file holds the pausing KOReader's PID; a tiny watchdog
+-- resumes the status bar if that KOReader exits or crashes, so the Kindle's own UI never keeps a frozen clock.
+local STATUS_BAR = "JunoStatusBarDriver"
+local STATUS_BAR_FLAG = "/tmp/kindledash-statusbar-paused"
+local statusbar_watchdog = false
+
+local function own_pid()
+    local f = io.open("/proc/self/stat", "r")
+    if not f then return nil end
+    local pid = tonumber((f:read("*l") or ""):match("^(%d+)"))
+    f:close()
+    return pid
+end
+
+local function pause_status_bar(on)
+    if not Device:isKindle() then return end
+    local pid = own_pid()
+    if not pid then return end
+    if not on then
+        os.execute(string.format('[ "$(cat %s 2>/dev/null)" = "%d" ] && rm -f %s && killall -CONT %s >/dev/null 2>&1',
+            STATUS_BAR_FLAG, pid, STATUS_BAR_FLAG, STATUS_BAR))
+        return
+    end
+    if not statusbar_watchdog then
+        statusbar_watchdog = true
+        os.execute(string.format("(exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; while kill -0 %d 2>/dev/null; do sleep 20; done; "
+            .. '[ "$(cat %s 2>/dev/null)" = "%d" ] && rm -f %s && killall -CONT %s) </dev/null >/dev/null 2>&1 &',
+            pid, STATUS_BAR_FLAG, pid, STATUS_BAR_FLAG, STATUS_BAR))
+    end
+    os.execute(string.format("killall -STOP %s >/dev/null 2>&1 && echo %d > %s", STATUS_BAR, pid, STATUS_BAR_FLAG))
 end
 
 local function wifi_off()
@@ -428,6 +504,16 @@ end
 
 function Dash:location() return self:get("location", DEFAULT_LOCATION) end
 function Dash:symbols() return self:get("symbols", DEFAULT_SYMBOLS) end
+
+-- Symbols as people type them: currency pairs as "USD/INR" rather than Yahoo's "USDINR=X".
+function Dash:symbolsText()
+    local out = {}
+    for _, sym in ipairs(self:symbols()) do
+        local base, quote = sym:match("^(%u%u%u)(%u%u%u)=X$")
+        table.insert(out, base and (base .. "/" .. quote) or sym)
+    end
+    return table.concat(out, ", ")
+end
 function Dash:use24() return self:get("clock24", false) end
 function Dash:powerSave() return self:get("wifi_off", true) end
 
@@ -437,13 +523,15 @@ function Dash:addToMainMenu(menu_items)
         sorting_hint = "tools",
         sub_item_table = {
             { text = _("Open dashboard"), callback = function() self:show() end },
+            { text = _("Edit from phone"), callback = function() self:showPhoneEdit() end },
+            { text = T(_("Version %1"), VERSION), enabled_func = function() return false end, separator = true },
             {
                 text = _("Open when KOReader starts"),
                 checked_func = function() return self:get("autostart", true) end,
                 callback = function() self:put("autostart", not self:get("autostart", true)) end,
             },
             {
-                text_func = function() return T(_("Stocks: %1"), table.concat(self:symbols(), ", ")) end,
+                text_func = function() return T(_("Stocks: %1"), self:symbolsText()) end,
                 keep_menu_open = true,
                 callback = function(touchmenu) self:editSymbols(touchmenu) end,
             },
@@ -451,6 +539,22 @@ function Dash:addToMainMenu(menu_items)
                 text_func = function() return T(_("Weather location: %1"), self:location().name) end,
                 keep_menu_open = true,
                 callback = function(touchmenu) self:editLocation(touchmenu) end,
+            },
+            {
+                text_func = function() return T(_("Sleep: %1"), SLEEP_LABELS[self:sleepMode()]) end,
+                help_text = _("Lets the Kindle sleep with the dashboard on screen. It wakes by itself every minute to update the clock, and for data updates. From 11 PM to 6 AM only the clock updates; \"all night\" also stops the clock then and sleeps until 6 AM. Press the power button to use it; it stays awake for 2 minutes after you touch it. Never sleeps while charging or while the SSH server runs."),
+                sub_item_table = (function()
+                    local items = {}
+                    for _i, m in ipairs(SLEEP_MODES) do
+                        table.insert(items, {
+                            text = SLEEP_LABELS[m],
+                            radio = true,
+                            checked_func = function() return self:sleepMode() == m end,
+                            callback = function() self:setSleepMode(m) end,
+                        })
+                    end
+                    return items
+                end)(),
             },
             {
                 text = _("Turn Wi-Fi off between updates"),
@@ -511,14 +615,31 @@ function Dash:show()
     self.today_key = os.date("%Y-%m-%d")
     self.ticks = 0
     self.wifi_was_on = wifi_connected()
+    self.last_touch = os.time()
+    self.nap_task = self.nap_task or function() self:doNap() end
+    self:useLeaveAsIsSleepScreen(true)
+    pause_status_bar(true)
     local view = InputContainer:new{
         dimen = Geom:new{ x = 0, y = 0, w = W, h = H },
         covers_fullscreen = true,
     }
     view.ges_events.DashClose = { GestureRange:new{ ges = "hold", range = function() return view.dimen end } }
+    -- Any touch keeps the Kindle awake for a while (sleep mode).
+    local base_handle = view.handleEvent
+    view.handleEvent = function(v, event)
+        if event.handler == "onGesture" then
+            self.last_touch = os.time()
+            if self.nap_task then UIManager:unschedule(self.nap_task) end
+        end
+        return base_handle(v, event)
+    end
     view.onDashClose = function() self:close(); return true end
     view.onCloseWidget = function()
+        if self.phone then self.phone:stop("dashboard closed") end
         self:stopTimers()
+        self.asleep_until = nil
+        self:useLeaveAsIsSleepScreen(false)
+        pause_status_bar(false)
         self:setAwake(false)
         if view[1] then view[1]:free() end
         self.view = nil
@@ -542,19 +663,31 @@ function Dash:close()
     if self.view then UIManager:close(self.view, "full") end
 end
 
-function Dash:stopTimers() UIManager:unschedule(self.tick_task) end
+function Dash:stopTimers()
+    UIManager:unschedule(self.tick_task)
+    if self.nap_task then UIManager:unschedule(self.nap_task) end
+end
 
-function Dash:onSuspend() self:stopTimers() end
+function Dash:onSuspend()
+    if self.view and Device:isKindle() then nap_log("suspend (power button / KOReader sleep)") end
+    self:stopTimers()
+end
 
 function Dash:onResume()
     if not self.view then return end
+    if Device:isKindle() then nap_log("resume (power button)") end
+    self.last_touch = os.time() -- woken with the power button: stay awake for a while
+    self.asleep_until = nil
     self:setAwake(true)
     self:redraw("full")
     self:scheduleTick()
     UIManager:scheduleIn(5, function() if self.view then self:updateIfDue(false) end end)
 end
 
-function Dash:onCloseWidget() self:close() end
+function Dash:onCloseWidget()
+    if self.phone then self.phone:stop("KOReader closing") end
+    self:close()
+end
 
 -- Keep the Kindle from sleeping while the dashboard is open (same switches as KOReader's Keep alive plugin).
 function Dash:setAwake(on)
@@ -604,20 +737,207 @@ function Dash:flip()
     self:redraw("full")
 end
 
+--------------------------------------------------------------------------
+-- Sleep mode
+
+function Dash:sleepMode()
+    local m = self:get("sleep_mode", USER_DEFAULTS.sleep_mode or "off")
+    if m == "night" then m = "deep" end -- pre-1.1 name
+    return SLEEP_LABELS[m] and m or "off"
+end
+
+function Dash:canNap() return self.nap_fn ~= nil or (Device:isKindle() and RTC_DIR ~= nil) end
+
+local function is_night(t)
+    local h = tonumber(os.date("%H", t))
+    return h >= NIGHT_FROM or h < NIGHT_TO
+end
+
+local function night_end(now)
+    local d = os.date("*t", now)
+    local target = os.time{ year = d.year, month = d.month, day = d.day, hour = NIGHT_TO, min = 0, sec = 5 }
+    if target <= now then target = target + 86400 end
+    return target
+end
+
+-- With sleep mode on, nights (11 PM–6 AM) are clock-only: no weather, stock or holiday updates.
+function Dash:quietNight(now)
+    return self:sleepMode() ~= "off" and is_night(now)
+end
+
+-- While the dashboard is open, KOReader's sleep screen is "leave as-is" so the dashboard stays visible.
+function Dash:useLeaveAsIsSleepScreen(on)
+    local keys = { "screensaver_type", "screensaver_show_message" }
+    if on then
+        if not self:get("saved_sleep_screen") then
+            local saved = {}
+            for _i, k in ipairs(keys) do
+                local v = G_reader_settings:readSetting(k)
+                saved[k] = { set = v ~= nil, value = v }
+            end
+            self:put("saved_sleep_screen", saved)
+        end
+        G_reader_settings:saveSetting("screensaver_type", "disable")
+        G_reader_settings:saveSetting("screensaver_show_message", false)
+    else
+        local saved = self:get("saved_sleep_screen")
+        if saved then
+            for _i, k in ipairs(keys) do
+                local entry = saved[k]
+                if entry and entry.set then G_reader_settings:saveSetting(k, entry.value) else G_reader_settings:delSetting(k) end
+            end
+            self:put("saved_sleep_screen", nil)
+        end
+    end
+end
+
+-- Returns why the Kindle can't nap right now, or nil.
+function Dash:napBlocker()
+    if not self.view then return "closed" end
+    local mode = self:sleepMode()
+    if mode == "off" then return "off" end
+    if not self:canNap() then return "unsupported" end
+    if self.fetching then return "updating" end
+    if self.phone then return "phone editing" end
+    if ssh_running() then return "SSH server running" end
+    if Device:hasBattery() and Device:getPowerDevice():isCharging() then return "charging" end
+    if os.time() - (self.last_touch or 0) < AWAKE_AFTER_TOUCH then return "recently used" end
+    if UIManager:getTopmostVisibleWidget() ~= self.view then return "dialog open" end
+    return nil
+end
+
+function Dash:maybeNap()
+    if not self.nap_task then return end
+    UIManager:unschedule(self.nap_task)
+    local blocker = self:napBlocker()
+    if blocker ~= self.nap_blocker and blocker ~= "recently used" then nap_log("awake: " .. tostring(blocker or "napping allowed")) end
+    self.nap_blocker = blocker
+    if blocker then return end
+    UIManager:scheduleIn(2, self.nap_task) -- let the e-ink finish its refresh first
+end
+
+function Dash:doNap()
+    self.nap_blocker = self:napBlocker()
+    if self.nap_blocker then return end
+    local now = os.time()
+    local night = self:sleepMode() == "deep" and is_night(now)
+    local target = night and night_end(now) or (now - now % 60 + 60)
+    if night and not self.asleep_until then
+        -- Show "Sleeping until 6:00 AM" before going to sleep for the night.
+        self.asleep_until = target
+        self:redraw("full")
+        UIManager:scheduleIn(3, self.nap_task)
+        return
+    end
+    local seconds = target - now
+    if seconds < NAP_MIN then return end
+    UIManager:forceRePaint()
+    logger.dbg("kindledash: napping", seconds, "s")
+    if not self.nap_fn then nap_log(string.format("nap %ds%s", seconds, night and " (night)" or "")) end
+    local slept = (self.nap_fn or kernel_nap)(seconds)
+    self.last_nap = { at = now, planned = seconds, slept = slept }
+    if slept < seconds - 3 then
+        -- Woken early (power button): stay awake so the dashboard can be used.
+        self.last_touch = os.time()
+        if not self.nap_fn then nap_log(string.format("woken early after %ds", slept)) end
+    end
+    if self.asleep_until and (os.time() >= self.asleep_until - 10 or slept < seconds - 3) then
+        self.asleep_until = nil
+        self:redraw("full")
+    end
+    -- The minute tick is now due and runs next; it schedules the following nap.
+end
+
+function Dash:setSleepMode(mode)
+    self:put("sleep_mode", mode)
+    self.asleep_until = nil
+    if self.view then self:redraw("ui") end
+end
+
+-- "Edit from phone": start the LAN editing page and show its QR code until stopped.
+function Dash:showPhoneEdit()
+    if self.phone then return self:showPhonePanel() end
+    self:ensureOnline(function(online)
+        if not online then
+            UIManager:show(InfoMessage:new{ text = _("Wi-Fi is not connected, so the phone can't reach the Kindle.") })
+            return
+        end
+        self._phone_mod = self._phone_mod or dofile(PLUGIN_DIR .. "phone.lua")
+        local phone, err = self._phone_mod.start(self, function()
+            self.phone = nil
+            if self.phone_panel then
+                UIManager:close(self.phone_panel)
+                self.phone_panel = nil
+            end
+            self:changed()
+            if self:powerSave() and self.view then UIManager:scheduleIn(1, wifi_off) end
+        end)
+        if not phone then
+            UIManager:show(InfoMessage:new{ text = T(_("Couldn't start phone editing: %1"), tostring(err)) })
+            return
+        end
+        self.phone = phone
+        self:showPhonePanel()
+    end, true, true)
+end
+
+function Dash:showPhonePanel()
+    if self.phone_panel or not self.phone then return end
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    if W ~= sw or H ~= sh then _faces = {} end
+    W, H = sw, sh
+    local qr_size = math.floor(math.min(sw, sh) * 0.55)
+    local info_w = math.floor(sw * 0.42)
+    local info = VerticalGroup:new{
+        align = "left",
+        text(_("Edit from your phone"), 44, { style = "b" }),
+        vspace(24),
+        textbox(_("1. Connect your phone to the same Wi-Fi as the Kindle.\n2. Scan this code with the phone camera, or open:"), 28, info_w),
+        vspace(12),
+        text(self.phone.url, 28, { style = "b", max_width = info_w }),
+        vspace(20),
+        textbox(_("Edit tasks, notes, stocks and the weather location. Changes show here straight away. Editing stops by itself after 15 minutes without changes."), 26, info_w, { color = DARK }),
+        vspace(28),
+        small_button(_("Stop editing"), function() if self.phone then self.phone:stop("stopped on Kindle") end end, 28),
+    }
+    local content = HorizontalGroup:new{
+        align = "center",
+        QRWidget:new{ text = self.phone.url, width = qr_size, height = qr_size },
+        hspace(60),
+        info,
+    }
+    local panel = InputContainer:new{
+        dimen = Geom:new{ x = 0, y = 0, w = sw, h = sh }, covers_fullscreen = true,
+        FrameContainer:new{
+            width = sw, height = sh, padding = 0, bordersize = 0, background = WHITE,
+            CenterContainer:new{ dimen = Geom:new{ w = sw, h = sh }, content },
+        },
+    }
+    panel.onCloseWidget = function() self.phone_panel = nil end
+    self.phone_panel = panel
+    UIManager:show(panel, "full")
+end
+
 function Dash:showControls()
     local dialog
     local function item(label, fn)
         return { { text = label, callback = function() UIManager:close(dialog); fn() end } }
     end
     dialog = ButtonDialog:new{
-        title = _("Dashboard"),
+        title = T(_("Dashboard %1"), VERSION),
         buttons = {
             item(_("Refresh now"), function() self:updateIfDue(true) end),
-            item(T(_("Edit stocks (%1)"), table.concat(self:symbols(), ", ")), function() self:editSymbols() end),
+            item(_("Edit from phone"), function() self:showPhoneEdit() end),
+            item(T(_("Edit stocks (%1)"), self:symbolsText()), function() self:editSymbols() end),
             item(T(_("Weather location (%1)"), self:location().name), function() self:editLocation() end),
             item(self:powerSave() and _("Wi-Fi: off between updates ✓") or _("Wi-Fi: stays on"), function()
                 self:put("wifi_off", not self:powerSave())
                 self:redraw("ui")
+            end),
+            item(T(_("Sleep: %1"), SLEEP_LABELS[self:sleepMode()]), function()
+                local i = 1
+                for k, m in ipairs(SLEEP_MODES) do if m == self:sleepMode() then i = k end end
+                self:setSleepMode(SLEEP_MODES[i % #SLEEP_MODES + 1])
             end),
             item(_("Flip screen"), function() self:flip() end),
             item(_("Close dashboard"), function() self:close() end),
@@ -655,6 +975,7 @@ function Dash:onTick()
     end
     self:scheduleTick()
     self:updateIfDue(false)
+    self:maybeNap()
 end
 
 -- Register a widget that the minute tick refreshes in place.
@@ -673,7 +994,7 @@ function Dash:fetchWeather()
         "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
         .. "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day"
         .. "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset"
-        .. "&timezone=auto&forecast_days=5", loc.lat, loc.lon)
+        .. "&timezone=auto&forecast_days=6", loc.lat, loc.lon)
     local data, err = https_json(url)
     if not data then return nil, err end
     local cur, daily = data.current or {}, data.daily or {}
@@ -684,7 +1005,7 @@ function Dash:fetchWeather()
         code = num(cur.weather_code), is_day = cur.is_day ~= 0, days = {},
     }
     local times = type(daily.time) == "table" and daily.time or {}
-    for i = 1, math.min(5, #times) do
+    for i = 1, math.min(6, #times) do
         local function at(field) local t = daily[field]; return type(t) == "table" and t[i] or nil end
         local function hhmm(v) return type(v) == "string" and v:sub(12, 16) or nil end
         table.insert(w.days, {
@@ -695,6 +1016,74 @@ function Dash:fetchWeather()
         })
     end
     return w
+end
+
+-- Forecast days from today on (up to 5). Open-Meteo's list can still start with yesterday
+-- just after local midnight, and stored data ages too, so pick by date rather than position.
+function Dash:forecast()
+    local w = self:get("weather")
+    local today, out = os.date("%Y-%m-%d"), {}
+    for _, d in ipairs(w and w.days or {}) do
+        if d.date >= today and #out < 5 then table.insert(out, d) end
+    end
+    return out, today
+end
+
+-- India's National AQI (CPCB): sub-index per pollutant from breakpoints, AQI = highest sub-index.
+-- Concentration upper limits per band (µg/m³; CO in mg/m³) for AQI bands 0–50, 51–100, 101–200, 201–300, 301–400, 401–500.
+local CPCB = {
+    { key = "pm2_5", label = "PM2.5", hours = 24, limits = { 30, 60, 90, 120, 250, 380 } },
+    { key = "pm10", label = "PM10", hours = 24, limits = { 50, 100, 250, 350, 430, 510 } },
+    { key = "nitrogen_dioxide", label = "NO₂", hours = 24, limits = { 40, 80, 180, 280, 400, 520 } },
+    { key = "sulphur_dioxide", label = "SO₂", hours = 24, limits = { 40, 80, 380, 800, 1600, 2400 } },
+    { key = "ozone", label = "O₃", hours = 8, limits = { 50, 100, 168, 208, 748, 1000 } },
+    { key = "carbon_monoxide", label = "CO", hours = 8, scale = 0.001, limits = { 1, 2, 10, 17, 34, 50 } },
+}
+local AQI_BANDS = { 50, 100, 200, 300, 400, 500 }
+local AQI_LABELS = { "Good", "Satisfactory", "Moderate", "Poor", "Very poor", "Severe" }
+
+local function cpcb_subindex(c, limits)
+    local lo_c, lo_i = 0, 0
+    for i, hi_c in ipairs(limits) do
+        if c <= hi_c or i == #limits then
+            local v = lo_i + (math.min(c, hi_c) - lo_c) * (AQI_BANDS[i] - lo_i) / (hi_c - lo_c)
+            return math.floor(v + 0.5)
+        end
+        lo_c, lo_i = hi_c, AQI_BANDS[i]
+    end
+end
+
+local function aqi_category(aqi)
+    for i, hi in ipairs(AQI_BANDS) do if aqi <= hi then return AQI_LABELS[i] end end
+    return AQI_LABELS[#AQI_LABELS]
+end
+
+function Dash:fetchAir()
+    local loc = self:location()
+    local keys = {}
+    for _, p in ipairs(CPCB) do table.insert(keys, p.key) end
+    local url = string.format("https://air-quality-api.open-meteo.com/v1/air-quality?latitude=%.4f&longitude=%.4f"
+        .. "&hourly=%s&past_hours=24&forecast_hours=1&timezone=auto", loc.lat, loc.lon, table.concat(keys, ","))
+    local data, err = https_json(url)
+    if not data then return nil, err end
+    local hourly = type(data.hourly) == "table" and data.hourly or {}
+    local best, dominant, values = nil, nil, {}
+    for _, p in ipairs(CPCB) do
+        local series = type(hourly[p.key]) == "table" and hourly[p.key] or {}
+        local sum, n = 0, 0
+        for i = #series, math.max(1, #series - p.hours + 1), -1 do
+            if num(series[i]) then sum = sum + series[i]; n = n + 1 end
+        end
+        if n >= math.ceil(p.hours * 0.6) then
+            local avg = sum / n * (p.scale or 1)
+            values[p.key] = avg
+            local si = cpcb_subindex(avg, p.limits)
+            if not best or si > best then best, dominant = si, p.label end
+        end
+    end
+    if not best or not values.pm2_5 and not values.pm10 then return nil, "no particulate data" end
+    return { at = os.time(), aqi = best, category = aqi_category(best), dominant = dominant,
+        pm25 = values.pm2_5, pm10 = values.pm10 }
 end
 
 function Dash:fetchQuote(symbol)
@@ -714,13 +1103,18 @@ function Dash:fetchQuote(symbol)
         if num(t) and num(closes[i]) then table.insert(points, { t, closes[i] }) end
     end
     local regular = type(meta.currentTradingPeriod) == "table" and meta.currentTradingPeriod.regular
+    local name = type(meta.shortName) == "string" and meta.shortName or (type(meta.longName) == "string" and meta.longName or symbol)
+    local currency_pair = meta.instrumentType == "CURRENCY" and name:match("^%u%u%u/%u%u%u$")
     return {
         symbol = symbol,
-        name = type(meta.shortName) == "string" and meta.shortName or (type(meta.longName) == "string" and meta.longName or symbol),
+        label = currency_pair and name or nil, -- "USD/INR" instead of "INR=X"
+        name = currency_pair and _("Exchange rate") or name,
         price = meta.regularMarketPrice,
         prev = num(meta.chartPreviousClose) or num(meta.previousClose),
         currency = type(meta.currency) == "string" and meta.currency or "",
         time = num(meta.regularMarketTime),
+        day_low = num(meta.regularMarketDayLow), day_high = num(meta.regularMarketDayHigh),
+        year_low = num(meta.fiftyTwoWeekLow), year_high = num(meta.fiftyTwoWeekHigh),
         points = points,
         period = type(regular) == "table" and num(regular.start) and { start = regular.start, stop = regular["end"] } or nil,
     }
@@ -759,6 +1153,8 @@ end
 function Dash:weatherDue(now)
     local w = self:get("weather")
     if not w then return true end
+    -- Air quality missing (first run after an update or a failed fetch): try again, at most hourly.
+    if not self:get("air") and now - (self.air_tried or 0) >= WEATHER_EVERY then return true end
     local hour = tonumber(os.date("%H", now))
     if hour >= QUIET_FROM and hour < QUIET_TO then return false end
     return now - (w.at or 0) >= WEATHER_EVERY
@@ -767,6 +1163,11 @@ end
 function Dash:stocksDue(now)
     local s = self:get("stocks")
     if not s or #(s.items or {}) == 0 then return true end
+    local have = {}
+    for _, q in ipairs(s.items) do have[q.symbol] = true end
+    for _, sym in ipairs(self:symbols()) do
+        if not have[sym] then return true end -- symbol list changed
+    end
     local age = now - (s.at or 0)
     local state, p = self:marketState()
     if state == "open" then return age >= STOCKS_OPEN_EVERY end
@@ -780,6 +1181,7 @@ function Dash:updateIfDue(manual, only)
     if self.fetching then return end
     local now = os.time()
     if not manual and self.retry_at and now < self.retry_at then return end
+    if not manual and self:quietNight(now) and self:get("weather") and self:get("stocks") then return end
     local jobs = {}
     if (only == nil or only == "weather") and (manual or self:weatherDue(now)) then table.insert(jobs, "weather") end
     if (only == nil or only == "stocks") and (manual or self:stocksDue(now)) then table.insert(jobs, "stocks") end
@@ -792,10 +1194,13 @@ function Dash:updateIfDue(manual, only)
         self.last_error = #errors > 0 and table.concat(errors, "; ") or nil
         self.retry_at = self.last_error and (os.time() + RETRY_AFTER) or nil
         if self.last_error then logger.warn("kindledash:", self.last_error) end
-        if went_online and self:powerSave() and self.view then
+        if went_online and self:powerSave() and self.view and not self.phone then
             UIManager:scheduleIn(1, wifi_off)
         end
-        if self.view then self:redraw("full") end
+        if self.view then
+            self:redraw("full")
+            self:maybeNap()
+        end
     end
 
     local function run()
@@ -808,6 +1213,9 @@ function Dash:updateIfDue(manual, only)
             if job == "weather" then
                 local w, err = self:fetchWeather()
                 if w then self:put("weather", w) else table.insert(errors, "weather: " .. tostring(err)) end
+                self.air_tried = os.time()
+                local a, aerr = self:fetchAir()
+                if a then self:put("air", a) else table.insert(errors, "air quality: " .. tostring(aerr)) end
             elseif job == "holidays" then
                 local h, err = self:fetchHolidays()
                 if not h then table.insert(errors, "holidays: " .. tostring(err)) end
@@ -821,26 +1229,31 @@ function Dash:updateIfDue(manual, only)
         UIManager:scheduleIn(manual and 1 or 0, step)
     end
 
-    if wifi_connected() then return run() end
-    if not (manual or self:powerSave()) then
+    self:ensureOnline(function(online)
+        if online then return run() end
         self.fetching = false
-        self.retry_at = now + RETRY_AFTER
-        return
-    end
+        self.retry_at = os.time() + RETRY_AFTER
+        if manual then
+            self.last_error = _("Wi-Fi did not connect")
+            UIManager:show(InfoMessage:new{ text = _("Wi-Fi did not connect. Showing saved data."), timeout = 3 })
+        end
+    end, manual or self:powerSave(), manual)
+end
+
+-- Calls cb(true) once Wi-Fi is connected, switching it on first if allowed (polls up to 60 s), else cb(false).
+function Dash:ensureOnline(cb, allow_enable, announce)
+    if wifi_connected() then return cb(true) end
+    if not allow_enable then return cb(false) end
     wifi_on()
-    if manual then UIManager:show(InfoMessage:new{ text = _("Connecting to Wi-Fi…"), timeout = 2 }) end
+    if announce then UIManager:show(InfoMessage:new{ text = _("Connecting to Wi-Fi…"), timeout = 2 }) end
     local tries = 0
     local function poll()
         tries = tries + 1
-        if wifi_connected() then return run() end
+        if wifi_connected() then return cb(true) end
         if tries % 15 == 0 then wifi_on() end
         if tries >= 60 then
-            self.fetching = false
-            self.retry_at = os.time() + RETRY_AFTER
-            self.last_error = _("Wi-Fi did not connect")
-            if manual then UIManager:show(InfoMessage:new{ text = _("Wi-Fi did not connect. Showing saved data."), timeout = 3 }) end
-            if self:powerSave() then wifi_off() end
-            return
+            if self:powerSave() and not self.phone then wifi_off() end
+            return cb(false)
         end
         UIManager:scheduleIn(1, poll)
     end
@@ -1067,9 +1480,51 @@ function Dash:editNotes()
     dialog:onShowKeyboard()
 end
 
-local function parse_symbols(s)
+function Dash:changed()
+    if self.view then self:redraw("ui") end
+end
+
+local parse_symbols
+
+-- Accepts "IBM, GTLB" or a list; keeps up to MAX_SYMBOLS, refetches prices.
+function Dash:setSymbols(input)
+    local list = type(input) == "table" and input or parse_symbols(input)
+    if #list == 0 then list = DEFAULT_SYMBOLS end
+    while #list > MAX_SYMBOLS do table.remove(list) end
+    self:put("symbols", list)
+    self:put("stocks", nil)
+    if self.view then
+        self:redraw("ui")
+        self:updateIfDue(true, "stocks")
+    end
+end
+
+-- Looks a city up (Open-Meteo geocoding) and makes it the weather/panchang location. Returns ok, label_or_error.
+function Dash:lookupLocation(name)
+    name = trim(name)
+    if name == "" then
+        self:put("location", DEFAULT_LOCATION)
+    else
+        if not wifi_connected() then return false, _("Connect to Wi-Fi to look up a location.") end
+        local data, err = https_json("https://geocoding-api.open-meteo.com/v1/search?count=1&name=" .. url_encode(name))
+        local hit = data and type(data.results) == "table" and data.results[1]
+        if not hit or not num(hit.latitude) then return false, T(_("Could not find %1. %2"), name, err or "") end
+        local label = hit.name .. (type(hit.admin1) == "string" and (", " .. hit.admin1) or "")
+        self:put("location", { name = label, lat = hit.latitude, lon = hit.longitude })
+    end
+    self.pcache = nil
+    self:put("weather", nil)
+    self:put("air", nil)
+    if self.view then self:updateIfDue(true, "weather") end
+    return true, self:location().name
+end
+
+function parse_symbols(s)
     local out, seen = {}, {}
-    for sym in (s or ""):upper():gmatch("[^,%s]+") do
+    for word in (s or ""):upper():gmatch("[^,%s]+") do
+        local sym = word
+        local base, quote = sym:match("^(%u%u%u)/(%u%u%u)$")
+        if base then sym = base .. quote .. "=X" end -- currency pair, e.g. USD/INR -> USDINR=X
         if sym:match("^[%w%.%-%^=]+$") and not seen[sym] then
             seen[sym] = true
             table.insert(out, sym)
@@ -1082,24 +1537,17 @@ function Dash:editSymbols(touchmenu)
     local dialog
     dialog = InputDialog:new{
         title = _("Stocks"),
-        description = T(_("Up to %1 Yahoo Finance symbols, separated by commas. Examples: IBM, GTLB, SNDK, AAPL, RELIANCE.NS, ^GSPC"), MAX_SYMBOLS),
-        input = table.concat(self:symbols(), ", "),
+        description = T(_("Up to %1 Yahoo Finance symbols, separated by commas. Examples: IBM, AAPL, RELIANCE.NS, ^GSPC, USD/INR"), MAX_SYMBOLS),
+        input = self:symbolsText(),
         buttons = { {
             { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
             {
                 text = _("Save"), is_enter_default = true,
                 callback = function()
-                    local list = parse_symbols(dialog:getInputText())
+                    local input = dialog:getInputText()
                     UIManager:close(dialog)
-                    if #list == 0 then list = DEFAULT_SYMBOLS end
-                    while #list > MAX_SYMBOLS do table.remove(list) end
-                    self:put("symbols", list)
-                    self:put("stocks", nil)
+                    self:setSymbols(input)
                     if touchmenu then touchmenu:updateItems() end
-                    if self.view then
-                        self:redraw("ui")
-                        self:updateIfDue(true, "stocks")
-                    end
                 end,
             },
         } },
@@ -1120,33 +1568,12 @@ function Dash:editLocation(touchmenu)
             {
                 text = _("Save"), is_enter_default = true,
                 callback = function()
-                    local name = trim(dialog:getInputText())
+                    local name = dialog:getInputText()
                     UIManager:close(dialog)
-                    local function done()
-                        if touchmenu then touchmenu:updateItems() end
-                        if self.view then self:updateIfDue(true, "weather") end
-                    end
-                    if name == "" then
-                        self:put("location", DEFAULT_LOCATION)
-                        self:put("weather", nil)
-                        return done()
-                    end
-                    if not wifi_connected() then
-                        UIManager:show(InfoMessage:new{ text = _("Connect to Wi-Fi to look up a location.") })
-                        return
-                    end
-                    local data, err = https_json("https://geocoding-api.open-meteo.com/v1/search?count=1&name=" .. url_encode(name))
-                    local hit = data and type(data.results) == "table" and data.results[1]
-                    if not hit or not num(hit.latitude) then
-                        UIManager:show(InfoMessage:new{ text = T(_("Could not find %1. %2"), name, err or "") })
-                        return
-                    end
-                    local label = hit.name .. (type(hit.admin1) == "string" and (", " .. hit.admin1) or "")
-                    self:put("location", { name = label, lat = hit.latitude, lon = hit.longitude })
-                    self.pcache = nil
-                    self:put("weather", nil)
-                    UIManager:show(InfoMessage:new{ text = T(_("Weather location set to %1."), label), timeout = 3 })
-                    done()
+                    local ok, msg = self:lookupLocation(name)
+                    UIManager:show(InfoMessage:new{
+                        text = ok and T(_("Weather location set to %1."), msg) or msg, timeout = ok and 3 or nil })
+                    if touchmenu then touchmenu:updateItems() end
                 end,
             },
         } },
@@ -1203,14 +1630,14 @@ function Dash:battery()
 end
 
 function Dash:buildHeader(width, title, subtitle, show_time)
-    local left = HorizontalGroup:new{ align = "bottom", text(title, 46, { style = "b" }) }
-    if subtitle and subtitle ~= "" then
-        table.insert(left, hspace(20))
-        table.insert(left, text(subtitle, 28, { color = DARK, max_width = math.floor(width * 0.45) }))
-    end
+    local title_w = text(title, 46, { style = "b" })
+    local left = HorizontalGroup:new{ align = "bottom", title_w }
     local right = HorizontalGroup:new{ align = "center" }
-    if show_time then
-        local tw = text(os.date("%a %d %b · ") .. short_time(os.time(), self:use24()), 24, { style = "b" })
+    if show_time and self.asleep_until then
+        table.insert(right, text(T(_("Sleeping until %1"), short_time(self.asleep_until, self:use24())), 26, { style = "b" }))
+        table.insert(right, hspace(24))
+    elseif show_time then
+        local tw = text(os.date("%a %d %b · ") .. short_time(os.time(), self:use24()), 26, { style = "b" })
         table.insert(right, self:clock(tw, function()
             tw:setText(os.date("%a %d %b · ") .. short_time(os.time(), self:use24()))
         end))
@@ -1222,6 +1649,12 @@ function Dash:buildHeader(width, title, subtitle, show_time)
     if bat then table.insert(right, bat); table.insert(right, hspace(24)) end
     table.insert(right, icon(ICON.cog, 34))
     local right_tap = tappable(FrameContainer:new{ bordersize = 0, padding = px(8), right }, function() self:showControls() end)
+    if subtitle and subtitle ~= "" then
+        table.insert(left, hspace(20))
+        local room = width - title_w:getSize().w - right_tap:getSize().w - px(60)
+        table.insert(left, text(subtitle, 32, { style = "b", color = Blitbuffer.COLOR_GRAY_3, max_width = room }))
+        left:resetLayout()
+    end
     return VerticalGroup:new{
         align = "left",
         spread(width, left, right_tap, px(70)),
@@ -1246,7 +1679,7 @@ function Dash:stockRow(q, widths, sizes)
         pct = change / q.prev * 100
         glyph = change >= 0 and ICON.up or ICON.down
     end
-    local sym = text(q.symbol, sizes.sym, { style = "b" })
+    local sym = text(q.label or q.symbol, sizes.sym, { style = "b" })
     local price = text(q.missing and "—" or fmt_price(q.price), sizes.price, { style = "b" })
     local delta
     if pct then
@@ -1261,12 +1694,37 @@ function Dash:stockRow(q, widths, sizes)
     return sym, price, delta, change
 end
 
+-- Next public holiday from today: name, days until (0 = today).
+function Dash:nextHoliday()
+    local data = self:holidayData()
+    if self._holiday_keys_for ~= data then
+        local keys = {}
+        for k, list in pairs(data.days or {}) do
+            for _, h in ipairs(list) do if h[2] then table.insert(keys, k); break end end
+        end
+        table.sort(keys)
+        self._holiday_keys, self._holiday_keys_for = keys, data
+    end
+    local today = os.date("%Y-%m-%d")
+    for _, k in ipairs(self._holiday_keys) do
+        if k >= today then
+            local y, m, d = k:match("(%d+)-(%d+)-(%d+)")
+            local now = os.date("*t")
+            local days = math.floor((date_at_noon(tonumber(y), tonumber(m), tonumber(d))
+                - date_at_noon(now.year, now.month, now.day)) / 86400 + 0.5)
+            for _, h in ipairs(data.days[k]) do
+                if h[2] then return holiday_label(h[1]), days end
+            end
+        end
+    end
+end
+
 function Dash:pageToday(cw, ch)
     local left_w = math.floor(cw * 0.47)
     local gap = px(36)
     local right_w = cw - left_w - 2 * gap - px(2)
 
-    -- Left: big clock, weather, quote
+    ---- Left: big clock, weather, details, quote
     -- Biggest clock that fits the column, sized for the widest time so it never jumps.
     local t, ampm = clock_text(self:use24())
     local widest = self:use24() and "20:08" or "10:08"
@@ -1278,86 +1736,140 @@ function Dash:pageToday(cw, ch)
         if fits then break end
         size = size - 8
     end
-    local tw = text(t, size, { style = "b" })
-    local aw = text(ampm, math.floor(size * 0.27), { style = "b" })
-    local clock = self:clock(HorizontalGroup:new{ align = "bottom", tw, hspace(12), aw }, function()
-        local nt, na = clock_text(self:use24())
-        tw:setText(nt); aw:setText(na)
-    end)
-    local clock_box = box(clock, left_w)
+    local clock_box
+    if self.asleep_until then
+        clock_box = box(VerticalGroup:new{
+            align = "left",
+            HorizontalGroup:new{ align = "center", icon(ICON.moon, 84), hspace(24), text(_("Sleeping"), 84, { style = "b" }) },
+            vspace(10),
+            text(T(_("until %1 · press power to wake"), short_time(self.asleep_until, self:use24())), 30, { style = "b", color = DARK }),
+        }, left_w, math.floor(size * 1.15))
+    else
+        local tw = text(t, size, { style = "b" })
+        local aw = text(ampm, math.floor(size * 0.27), { style = "b" })
+        local clock = self:clock(HorizontalGroup:new{ align = "bottom", tw, hspace(12), aw }, function()
+            local nt, na = clock_text(self:use24())
+            tw:setText(nt); aw:setText(na)
+        end)
+        clock_box = box(clock, left_w)
+    end
 
     local w = self:get("weather")
+    local today = self:forecast()[1] or {}
     local weather
     if w and w.temp then
         local label, glyph = self:weatherNow(w)
-        local today = w.days and w.days[1] or {}
         weather = HorizontalGroup:new{
             align = "center",
-            icon(glyph, 110),
-            hspace(26),
-            text(round(w.temp) .. "°", 96, { style = "b" }),
-            hspace(26),
+            icon(glyph, 104),
+            hspace(24),
+            text(round(w.temp) .. "°", 92, { style = "b" }),
+            hspace(24),
             VerticalGroup:new{
                 align = "left",
-                text(label, 30, { style = "b", max_width = left_w - px(330) }),
-                text(T(_("feels %1°"), round(w.feels or w.temp)), 22, { color = DARK }),
-                text((today.max and today.min) and T(_("%1° / %2° today"), round(today.max), round(today.min)) or "", 22, { color = DARK }),
+                text(label, 34, { style = "b", max_width = left_w - px(320) }),
+                text(T(_("feels %1°"), round(w.feels or w.temp)), 28, { color = DARK }),
+                text((today.max and today.min) and (T(_("%1° / %2°"), round(today.max), round(today.min))
+                    .. (today.rain and T(_(" · rain %1%"), round(today.rain)) or "")) or "", 28, { color = DARK }),
             },
         }
     else
-        weather = VerticalGroup:new{ align = "left", text(_("Weather"), 34, { style = "b" }), text(_("Loads on the next update"), 22, { color = DARK }) }
+        weather = VerticalGroup:new{ align = "left", text(_("Weather"), 34, { style = "b" }), text(_("Loads on the next update"), 26, { color = DARK }) }
     end
     weather = tappable(weather, function() self:switchTab("weather") end)
+
+    -- Details: two columns of icon + value, then the next holiday across both.
+    -- Details: AQI on its own row, two-column pairs, then the next holiday.
+    local col_w = math.floor(left_w / 2)
+    local row_h = px(58)
+    local function item(glyph, value, bold, width)
+        return box(HorizontalGroup:new{ align = "center",
+            box(icon(glyph, 30, DARK), px(44), nil, "center"), hspace(12),
+            text(value, 30, { style = bold and "b" or nil, max_width = (width or col_w) - px(60) }) }, width or col_w, row_h)
+    end
+    local details = VerticalGroup:new{ align = "left" }
+    local air = self:get("air")
+    if air and air.aqi then
+        table.insert(details, item(ICON.leaf, T(_("AQI %1 · %2"), air.aqi, air.category), true, left_w))
+    end
+    local pairs_ = {}
+    if w and w.humidity then table.insert(pairs_, item(ICON.humidity, T(_("Humidity %1%"), round(w.humidity)))) end
+    if w and w.wind then table.insert(pairs_, item(ICON.wind, T(_("Wind %1 km/h"), round(w.wind)))) end
+    if today.sunrise then table.insert(pairs_, item(ICON.sunrise, today.sunrise)) end
+    if today.sunset then table.insert(pairs_, item(ICON.sunset, today.sunset)) end
+    for i = 1, #pairs_, 2 do
+        table.insert(details, HorizontalGroup:new{ align = "center", pairs_[i], pairs_[i + 1] or hspace(0) })
+    end
+    local hname, hdays = self:nextHoliday()
+    if hname then
+        local when = hdays == 0 and _("today") or (hdays == 1 and _("tomorrow") or T(_("in %1 days"), hdays))
+        table.insert(details, item(ICON.gift, T(_("%1 %2"), hname, when), true, left_w))
+    end
 
     self.quotes = self.quotes or dofile(PLUGIN_DIR .. "quotes.lua")
     local doy = tonumber(os.date("%j")) + tonumber(os.date("%Y")) * 366
     local q = self.quotes[(doy % #self.quotes) + 1]
     local quote = VerticalGroup:new{
         align = "left",
-        textbox("“" .. q[1] .. "”", 24, left_w, { style = "i" }),
+        textbox("“" .. q[1] .. "”", 28, left_w, { style = "i" }),
         vspace(6),
-        text("— " .. q[2], 20, { color = DARK }),
+        text("— " .. q[2], 24, { color = DARK }),
     }
-    local used = clock_box:getSize().h + px(18) + weather:getSize().h + quote:getSize().h
+    local used = clock_box:getSize().h + px(14) + weather:getSize().h + px(24) + details:getSize().h + quote:getSize().h
     local left = VerticalGroup:new{
         align = "left",
-        clock_box, vspace(18), weather,
-        VerticalSpan:new{ width = math.max(px(20), ch - used) },
+        clock_box, vspace(14), weather, vspace(24), details,
+        VerticalSpan:new{ width = math.max(px(16), ch - used) },
         quote,
     }
 
-    -- Right: tasks, then stocks
+    ---- Right: tasks, notes preview, stocks
+    local block_gap = px(20)
     local stocks = self:get("stocks", {})
     local items = stocks.items or {}
-    local stock_row_h = px(52)
     local state = self:marketState()
     local status = state == "open" and _("US market open") or _("US market closed")
     local stock_block = VerticalGroup:new{
         align = "left",
-        spread(right_w, caps(_("Stocks")), text(status, 20, { color = DARK })),
-        vspace(6),
+        spread(right_w, caps(_("Stocks")), text(status, 22, { color = DARK })),
+        vspace(4),
     }
     if #items == 0 then
-        table.insert(stock_block, text(_("Waiting for the first update…"), 22, { color = DARK }))
+        table.insert(stock_block, text(_("Waiting for the first update…"), 26, { color = DARK }))
     end
     for _, quote_item in ipairs(items) do
-        local sym, price, delta = self:stockRow(quote_item, nil, { sym = 26, price = 26, delta = 22 })
+        local sym, price, delta = self:stockRow(quote_item, nil, { sym = 32, price = 32, delta = 28 })
         local row = HorizontalGroup:new{
             align = "center",
-            box(sym, px(150)),
-            box(price, px(170), nil, "right"),
-            box(delta, right_w - px(320), nil, "right"),
+            box(sym, px(170)),
+            box(price, px(190), nil, "right"),
+            box(delta, right_w - px(360), nil, "right"),
         }
-        table.insert(stock_block, box(row, right_w, stock_row_h))
+        table.insert(stock_block, box(row, right_w, px(60)))
     end
     stock_block = tappable(stock_block, function() self:switchTab("stocks") end)
 
-    local tasks_h = ch - stock_block:getSize().h - px(30)
-    local tasks = self:taskList(right_w, tasks_h, 27, px(54), true)
+    local notes = trim(self:get("notes", ""))
+    local note_lines = 3
+    local notes_body
+    if notes == "" then
+        notes_body = text(_("No notes yet · tap to write"), 26, { color = DARK })
+    else
+        notes_body = textbox(notes, 26, right_w, { height = math.floor(px(26) * 1.25 * note_lines) })
+    end
+    local notes_block = tappable(VerticalGroup:new{
+        align = "left",
+        caps(_("Notes")), vspace(6), notes_body,
+    }, function() self:switchTab("notes") end)
+
+    local tasks_h = ch - stock_block:getSize().h - notes_block:getSize().h - 4 * block_gap - 2
+    local tasks = self:taskList(right_w, tasks_h, 30, px(58), true)
     local right = VerticalGroup:new{
         align = "left",
         topbox(tasks, right_w, tasks_h),
-        vspace(30),
+        VerticalSpan:new{ width = block_gap }, hrule(right_w, 1, LIGHT), VerticalSpan:new{ width = block_gap },
+        notes_block,
+        VerticalSpan:new{ width = block_gap }, hrule(right_w, 1, LIGHT), VerticalSpan:new{ width = block_gap },
         stock_block,
     }
 
@@ -1384,7 +1896,7 @@ function Dash:taskList(width, height, size, row_h, compact, columns)
     for i, t in ipairs(tasks) do if not t.done then table.insert(order, i) end end
     for i, t in ipairs(tasks) do if t.done then table.insert(order, i) end end
     if #order == 0 then
-        table.insert(list, textbox(_("No tasks yet. Tap + to add one.\nTap a task to tick it, hold to delete."), 24, width, { color = DARK }))
+        table.insert(list, textbox(_("No tasks yet. Tap + to add one.\nTap a task to tick it, hold to delete."), 26, width, { color = DARK }))
         list:resetLayout()
         return list
     end
@@ -1473,7 +1985,7 @@ function Dash:pageCalendar(cw, ch)
     local month_title = text(os.date("%B %Y", date_at_noon(y, m, 1)), 34, { style = "b" })
     local title = HorizontalGroup:new{
         align = "center", month_title, hspace(24),
-        text(hindu, 24, { color = DARK, max_width = cw - nav:getSize().w - month_title:getSize().w - px(60) }),
+        text(hindu, 26, { color = DARK, max_width = cw - nav:getSize().w - month_title:getSize().w - px(60) }),
     }
     local top = spread(cw, title, nav)
 
@@ -1485,9 +1997,9 @@ function Dash:pageCalendar(cw, ch)
     }
     local legend = HorizontalGroup:new{
         align = "center",
-        icon(ICON.amavasya, 20), hspace(8), text(en and "Amavasya" or "अमावस्या", 20, { color = DARK }), hspace(26),
-        icon(ICON.purnima, 20), hspace(8), text(en and "Purnima" or "पूर्णिमा", 20, { color = DARK }), hspace(26),
-        swatch, hspace(8), text(_("public holiday"), 20, { color = DARK }), hspace(26),
+        icon(ICON.amavasya, 22), hspace(8), text(en and "Amavasya" or "अमावस्या", 22, { color = DARK }), hspace(26),
+        icon(ICON.purnima, 22), hspace(8), text(en and "Purnima" or "पूर्णिमा", 22, { color = DARK }), hspace(26),
+        swatch, hspace(8), text(_("public holiday"), 22, { color = DARK }), hspace(26),
     }
     table.insert(legend, text(T(_("tithi at sunrise in %1 · tap a day for details"), self:location().name), 20,
         { color = DARK, max_width = cw - legend:getSize().w }))
@@ -1505,7 +2017,7 @@ function Dash:pageCalendar(cw, ch)
         local public = false
         for _, h in ipairs(hol) do if h[2] then public = true end end
         local today = is_this_month and day == now.day
-        local num = text(tostring(day), 30, { style = (today or public) and "b" or nil, color = today and WHITE or BLACK })
+        local num = text(tostring(day), 32, { style = (today or public) and "b" or nil, color = today and WHITE or BLACK })
         local badge = num
         if today then
             badge = FrameContainer:new{
@@ -1514,25 +2026,25 @@ function Dash:pageCalendar(cw, ch)
             }
         end
         local mark
-        if p and p.special == "amavasya" then mark = icon(ICON.amavasya, 22)
-        elseif p and p.special == "purnima" then mark = icon(ICON.purnima, 22) end
+        if p and p.special == "amavasya" then mark = icon(ICON.amavasya, 24)
+        elseif p and p.special == "purnima" then mark = icon(ICON.purnima, 24) end
         local head = HorizontalGroup:new{ align = "center", badge }
         if mark then table.insert(head, hspace(12)); table.insert(head, mark) end
         local content = VerticalGroup:new{ align = "left", head, vspace(2) }
         if p then
             local special = p.special ~= nil
-            table.insert(content, text(self:tithiLabel(p), 18,
+            table.insert(content, text(self:tithiLabel(p), 23,
                 { style = special and "b" or nil, color = special and BLACK or DARK, max_width = inner_w }))
         end
-        local line_h = px(24)
+        local line_h = px(29)
         local max_lines = math.max(0, math.floor((cell_h - 2 * pad - content:getSize().h) / line_h))
         for i, h in ipairs(hol) do
             if i > max_lines then break end
             if i == max_lines and #hol > max_lines then
-                table.insert(content, text(T(_("+%1 more"), #hol - i + 1), 16, { color = DARK }))
+                table.insert(content, text(T(_("+%1 more"), #hol - i + 1), 18, { color = DARK }))
                 break
             end
-            table.insert(content, text(holiday_label(h[1]), 16,
+            table.insert(content, text(holiday_label(h[1]), 20,
                 { style = h[2] and "b" or nil, color = h[2] and BLACK or DARK, max_width = inner_w }))
         end
         content:resetLayout()
@@ -1547,7 +2059,7 @@ function Dash:pageCalendar(cw, ch)
     local grid = VerticalGroup:new{ align = "left", top, vspace(10) }
     local names = HorizontalGroup:new{}
     for i, n in ipairs({ "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" }) do
-        table.insert(names, box(text(n, 22, { style = "b", color = i >= 6 and DARK or BLACK }), cell_w, names_h, "center"))
+        table.insert(names, box(text(n, 24, { style = "b", color = i >= 6 and DARK or BLACK }), cell_w, names_h, "center"))
     end
     table.insert(grid, names)
     table.insert(grid, hrule(cell_w * 7, px(2), BLACK))
@@ -1579,7 +2091,7 @@ function Dash:pageTasks(cw, ch)
         hspace(14),
         small_button(_("Full list"), function() self:showAllTasks() end),
     }
-    local top = spread(cw, text(_("Tap a task to tick it · hold to delete"), 22, { color = DARK }), controls)
+    local top = spread(cw, text(_("Tap a task to tick it · hold to delete"), 24, { color = DARK }), controls)
     local list_h = ch - top:getSize().h - px(20)
     return VerticalGroup:new{
         align = "left",
@@ -1591,7 +2103,9 @@ end
 function Dash:pageStocks(cw, ch)
     local s = self:get("stocks", {})
     local items = s.items or {}
-    local footer_left = text(T(_("Yahoo Finance · updated %1 · every 15 min while the US market is open"), ago(s.at)), 20, { color = DARK })
+    local footer_left = text(T(self:sleepMode() ~= "off"
+        and _("Yahoo Finance · updated %1 · every 15 min while the US market is open, not 11 PM–6 AM")
+        or _("Yahoo Finance · updated %1 · every 15 min while the US market is open"), ago(s.at)), 22, { color = DARK, max_width = cw - px(200) })
     local footer = spread(cw, footer_left, small_button(_("Edit stocks"), function() self:editSymbols() end))
     if #items == 0 then
         return VerticalGroup:new{ align = "left",
@@ -1599,26 +2113,34 @@ function Dash:pageStocks(cw, ch)
             footer }
     end
     local rows_h = ch - footer:getSize().h - px(16)
-    local row_h = math.min(px(170), math.floor(rows_h / math.max(#items, 3)))
+    local row_h = math.min(px(260), math.floor((rows_h - #items) / math.max(#items, 3)))
     local col_sym, col_price, col_delta = px(300), px(250), px(280)
     local spark_w = cw - col_sym - col_price - col_delta - px(60)
     local list = VerticalGroup:new{ align = "left" }
     for i, q in ipairs(items) do
         local sym, price, delta, change = self:stockRow(q, nil, { sym = 40, price = 44, delta = 30 })
-        local left = VerticalGroup:new{ align = "left", sym, vspace(4), text(q.name or "", 20, { color = DARK, max_width = col_sym - px(10) }) }
-        local mid = VerticalGroup:new{ align = "right", price, vspace(4), text(q.currency or "", 20, { color = DARK }) }
+        local left = VerticalGroup:new{ align = "left", sym, vspace(4), text(q.name or "", 22, { color = DARK, max_width = col_sym - px(10) }) }
+        local ranges = {}
+        if q.day_low and q.day_high then table.insert(ranges, T(_("Day %1–%2"), fmt_price(q.day_low), fmt_price(q.day_high))) end
+        if q.year_low and q.year_high then table.insert(ranges, T(_("52 wk %1–%2"), fmt_price(q.year_low), fmt_price(q.year_high))) end
+        local mid = VerticalGroup:new{ align = "right", price, vspace(4), text(q.currency or "", 22, { color = DARK }) }
         local chg = VerticalGroup:new{ align = "right", delta, vspace(4),
-            text(change and string.format("%+.2f", change) or "", 22, { color = DARK }) }
+            text(change and string.format("%+.2f", change) or "", 24, { color = DARK }) }
         local spark = Sparkline:new{
             width = spark_w, height = math.max(px(40), row_h - px(56)), points = q.points,
             baseline = q.prev, thickness = math.max(2, px(3)),
             t0 = q.period and q.period.start, t1 = q.period and q.period.stop,
         }
-        local row = HorizontalGroup:new{
-            align = "center",
-            box(left, col_sym), box(mid, col_price, nil, "right"), box(chg, col_delta, nil, "right"),
-            hspace(60), spark,
+        local numbers = VerticalGroup:new{
+            align = "left",
+            HorizontalGroup:new{ align = "center",
+                box(left, col_sym), box(mid, col_price, nil, "right"), box(chg, col_delta, nil, "right") },
         }
+        if #ranges > 0 and row_h >= px(150) then
+            table.insert(numbers, vspace(10))
+            table.insert(numbers, text(table.concat(ranges, "   ·   "), 24, { color = DARK, max_width = col_sym + col_price + col_delta }))
+        end
+        local row = HorizontalGroup:new{ align = "center", numbers, hspace(60), spark }
         table.insert(list, box(row, cw, row_h))
         if i < #items then table.insert(list, hrule(cw, 1, LIGHT)) end
     end
@@ -1628,7 +2150,8 @@ end
 function Dash:pageWeather(cw, ch)
     local w = self:get("weather")
     local footer = spread(cw,
-        text(T(_("Open-Meteo · updated %1 · hourly, paused 00:00–06:00"), ago(w and w.at)), 20, { color = DARK }),
+        text(T(_("Open-Meteo · updated %1 · hourly, paused %2"), ago(w and w.at),
+            self:sleepMode() ~= "off" and _("11 PM–6 AM") or _("12–6 AM")), 22, { color = DARK }),
         small_button(_("Change location"), function() self:editLocation() end))
     if not (w and w.temp) then
         return VerticalGroup:new{ align = "left",
@@ -1636,18 +2159,27 @@ function Dash:pageWeather(cw, ch)
             footer }
     end
     local label, glyph = self:weatherNow(w)
-    local today = w.days and w.days[1] or {}
+    local today = self:forecast()[1] or {}
     local details = VerticalGroup:new{
         align = "left",
         text(label, 46, { style = "b" }),
         vspace(8),
         text(T(_("Feels like %1°"), round(w.feels or w.temp)), 30),
         vspace(6),
-        text(T(_("Humidity %1% · Wind %2 km/h"), round(w.humidity or 0), round(w.wind or 0)), 24, { color = DARK }),
+        text(T(_("Humidity %1% · Wind %2 km/h"), round(w.humidity or 0), round(w.wind or 0)), 26, { color = DARK }),
+        vspace(6),
+        (function()
+            local air = self:get("air")
+            if not (air and air.aqi) then return VerticalSpan:new{ width = 0 } end
+            return HorizontalGroup:new{ align = "center",
+                icon(ICON.leaf, 28), hspace(10),
+                text(T(_("AQI %1 · %2"), air.aqi, air.category), 28, { style = "b" }), hspace(14),
+                text(T(_("(mainly %1)"), air.dominant or "PM2.5"), 24, { color = DARK }) }
+        end)(),
         vspace(6),
         HorizontalGroup:new{ align = "center",
-            icon(ICON.sunrise, 28, DARK), hspace(8), text(today.sunrise or "—", 24, { color = DARK }), hspace(24),
-            icon(ICON.sunset, 28, DARK), hspace(8), text(today.sunset or "—", 24, { color = DARK }) },
+            icon(ICON.sunrise, 28, DARK), hspace(8), text(today.sunrise or "—", 26, { color = DARK }), hspace(24),
+            icon(ICON.sunset, 28, DARK), hspace(8), text(today.sunset or "—", 26, { color = DARK }) },
     }
     local hero = HorizontalGroup:new{
         align = "center",
@@ -1657,23 +2189,23 @@ function Dash:pageWeather(cw, ch)
         hspace(70),
         details,
     }
-    local days = w.days or {}
+    local days, today_key = self:forecast()
     local col = math.floor(cw / math.max(1, #days))
     local forecast = HorizontalGroup:new{ align = "top" }
     for i, d in ipairs(days) do
         local yy, mo, da = d.date:match("(%d+)-(%d+)-(%d+)")
-        local name = i == 1 and _("Today") or (yy and os.date("%a", date_at_noon(tonumber(yy), tonumber(mo), tonumber(da))) or "?")
+        local name = d.date == today_key and _("Today") or (yy and os.date("%a", date_at_noon(tonumber(yy), tonumber(mo), tonumber(da))) or "?")
         local dlabel, dglyph = weather_info(d.code, false)
         local colw = VerticalGroup:new{
             align = "center",
-            text(name, 30, { style = "b" }),
-            vspace(12),
-            icon(dglyph, 80),
-            vspace(12),
-            text(string.format("%s° / %s°", d.max and round(d.max) or "?", d.min and round(d.min) or "?"), 32, { style = "b" }),
-            vspace(4),
-            text(dlabel, 20, { color = DARK, max_width = col - px(10) }),
-            text(d.rain and T(_("rain %1%"), d.rain) or "", 20, { color = DARK }),
+            text(name, 34, { style = "b" }),
+            vspace(16),
+            icon(dglyph, 104),
+            vspace(16),
+            text(string.format("%s° / %s°", d.max and round(d.max) or "?", d.min and round(d.min) or "?"), 38, { style = "b" }),
+            vspace(8),
+            text(dlabel, 26, { color = DARK, max_width = col - px(10) }),
+            text(d.rain and T(_("rain %1%"), d.rain) or "", 26, { color = DARK }),
         }
         table.insert(forecast, box(colw, col, nil, "center"))
     end
@@ -1688,7 +2220,7 @@ end
 
 function Dash:pageNotes(cw, ch)
     local notes = trim(self:get("notes", ""))
-    local footer = text(_("Tap anywhere on the note to edit"), 20, { color = DARK })
+    local footer = text(_("Tap anywhere on the note to edit"), 22, { color = DARK })
     local body_h = ch - footer:getSize().h - px(16)
     local body
     if notes == "" then

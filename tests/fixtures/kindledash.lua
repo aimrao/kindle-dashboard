@@ -11,5 +11,6 @@ return {
         { text = "Renew gym membership", done = false },
         { text = "Fix the leaking kitchen tap", done = false },
     },
+    ["symbols"] = { "IBM", "GTLB", "SNDK", "USDINR=X" },
     ["notes"] = "Guest Wi-Fi password is on the fridge.\nParcel waiting at reception after 6 pm.\nMom's birthday on the 18th — order cake by the 15th.",
 }

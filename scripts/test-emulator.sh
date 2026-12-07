@@ -9,11 +9,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KO_VERSION="${KO_VERSION:-v2026.07.1}"   # keep in step with the Kindle's KOReader
 CACHE="$ROOT/.cache"
 OUT="$ROOT/test-output"
-IMAGE="kindledash-test:latest"
+IMAGE="kindledash-test:2"
 
-if command -v podman >/dev/null; then ENGINE=podman
-elif command -v docker >/dev/null; then ENGINE=docker
-else echo "Install Podman or Docker first." >&2; exit 1; fi
+ENGINE="${CONTAINER_ENGINE:-}"   # force one with CONTAINER_ENGINE=docker|podman
+if [ -z "$ENGINE" ]; then
+    if command -v podman >/dev/null; then ENGINE=podman
+    elif command -v docker >/dev/null; then ENGINE=docker
+    else echo "Install Podman or Docker first." >&2; exit 1; fi
+fi
 
 if [ "$ENGINE" = podman ] && [ "$(uname)" = Darwin ]; then
     podman machine inspect --format '{{.State}}' 2>/dev/null | grep -q running || podman machine start
@@ -37,7 +40,7 @@ if ! $ENGINE image exists "$IMAGE" 2>/dev/null && ! $ENGINE image inspect "$IMAG
     $ENGINE build -t "$IMAGE" -f - "$ROOT" <<'EOF'
 FROM docker.io/library/debian:trixie
 RUN apt-get update -qq \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libsdl3-0 ca-certificates locales >/dev/null \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libsdl3-0 ca-certificates locales curl >/dev/null \
  && sed -i 's/# en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen && locale-gen >/dev/null \
  && rm -rf /var/lib/apt/lists/*
 EOF
@@ -46,7 +49,7 @@ fi
 rm -rf "$OUT" && mkdir -p "$OUT"
 # The plugin is copied into a scratch copy of KOReader so the cached download stays clean.
 SCRATCH="$(mktemp -d)"
-trap 'rm -rf "$SCRATCH"' EXIT
+trap 'rm -rf "$SCRATCH" 2>/dev/null || true' EXIT
 cp -R "$KO_DIR/lib/koreader" "$SCRATCH/ko"
 
 $ENGINE run --rm \

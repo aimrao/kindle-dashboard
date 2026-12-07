@@ -39,4 +39,4 @@ If a script says it can't reach the Kindle, check three things:
 
 ## SSH and the dashboard's Wi-Fi saving
 
-With **Turn Wi-Fi off between updates** on (the default), the dashboard switches Wi-Fi off after each update, *unless* KOReader's SSH server is running. Then it leaves Wi-Fi on so your session isn't cut. Stop the SSH server when you're done to get the battery savings back. To start SSH while the dashboard is open, close the dashboard first (gear → Close dashboard).
+With **Turn Wi-Fi off between updates** on (the default), the dashboard switches Wi-Fi off after each update, *unless* KOReader's SSH server is running. Then it leaves Wi-Fi on so your session isn't cut. Sleep mode likewise never naps while the SSH server runs. Stop the SSH server when you're done to get the battery savings back. To start SSH while the dashboard is open, close the dashboard first (gear → Close dashboard).

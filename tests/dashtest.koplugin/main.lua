@@ -17,6 +17,8 @@ function Test:init()
     local ui = self.ui
     local failures = 0
     local original_rotation = Screen:getRotationMode()
+    local original_sleep_screen = G_reader_settings:readSetting("screensaver_type")
+    local naps = {}
     local t = 0
 
     local function shot(name)
@@ -36,8 +38,16 @@ function Test:init()
         end)
     end
     local function dash() return ui.kindledash end
+    -- Naps shorter than 15 s are skipped, so wait out the end of a minute before forcing one.
+    local function wait_past_minute()
+        local left = 60 - os.time() % 60
+        if left < 17 then os.execute("sleep " .. (left + 1)) end
+    end
 
     step(1.8, "opens on start", function() assert(dash().view, "dashboard did not open on start") end)
+    step(0.1, "sleep screen is leave-as-is while open", function()
+        assert(G_reader_settings:readSetting("screensaver_type") == "disable", "screensaver_type not switched to disable")
+    end)
     step(0.2, "landscape while open", function()
         assert(Screen:getWidth() > Screen:getHeight(), "screen is not landscape")
         local m = tonumber(os.getenv("DASHTEST_MONTH") or "")
@@ -45,6 +55,24 @@ function Test:init()
     end)
     step(tonumber(os.getenv("DASHTEST_WAIT") or "15"), "today tab", function()
         dash():switchTab("today"); dash():redraw("full"); shot("1-today")
+    end)
+    step(0.1, "forecast starts today even if the data starts yesterday", function()
+        local saved = dash():get("weather")
+        local today = os.date("%Y-%m-%d")
+        dash():put("weather", { at = os.time(), temp = 20, days = {
+            { date = os.date("%Y-%m-%d", os.time() - 86400) }, { date = today }, { date = os.date("%Y-%m-%d", os.time() + 86400) } } })
+        local days, key = dash():forecast()
+        dash():put("weather", saved)
+        assert(key == today and days[1].date == today and #days == 2, "forecast should skip yesterday")
+    end)
+    step(0.1, "air quality and currency pair fetched", function()
+        assert(dash():symbolsText() == "IBM, GTLB, SNDK, USD/INR", "symbols shown as " .. dash():symbolsText())
+        if not dash():get("weather") then logger.warn("DASHTEST offline? skipping network checks"); return end
+        local air = dash():get("air")
+        assert(air and type(air.aqi) == "number" and air.category, "air quality missing after weather update")
+        local items = (dash():get("stocks") or {}).items or {}
+        local fx = items[4]
+        assert(fx and fx.symbol == "USDINR=X" and fx.label == "USD/INR", "USD/INR not fetched as a currency pair")
     end)
     local n = 2
     for _, tab in ipairs({ "calendar", "tasks", "stocks", "weather", "notes" }) do
@@ -87,6 +115,83 @@ function Test:init()
         UIManager:close(UIManager._window_stack[#UIManager._window_stack].widget)
         if #dash():tasks() > 0 then dash():toggleTask(1) end
     end)
+    step(1, "phone editing starts", function()
+        dash():showPhoneEdit()
+        assert(dash().phone and dash().phone.url, "phone server did not start")
+        local f = io.open(out .. "/phone_url.txt", "w"); f:write(dash().phone.url); f:close()
+    end)
+    step(1, "phone QR screen", function()
+        assert(dash().phone_panel, "QR panel not shown")
+        shot((n + 1) .. "a-phone-qr")
+    end)
+    step(8, "phone edits applied", function()
+        local function read(name)
+            local f = io.open(out .. "/" .. name); if not f then return "" end
+            local v = f:read("*a"); f:close(); return v
+        end
+        assert(read("phone_page.html"):find("Kindle Dashboard", 1, true), "phone page did not load")
+        assert(read("phone_add.txt") == "303", "add task returned " .. read("phone_add.txt"))
+        assert(read("phone_bad.txt") == "403", "wrong code returned " .. read("phone_bad.txt"))
+        local found = false
+        for _i, t in ipairs(dash():tasks()) do if t.text == "Call the plumber (from phone)" then found = true end end
+        assert(found, "task added from phone not found")
+        assert(dash():get("notes", "") == "Edited on the phone", "notes not updated from phone")
+        assert(dash().phone == nil, "phone editing should have stopped after Stop was pressed")
+        assert(dash().phone_panel == nil, "QR panel should close when editing stops")
+    end)
+    step(1, "nights are clock-only with sleep mode on", function()
+        local night = os.time{ year = 2026, month = 12, day = 7, hour = 23, min = 30 }
+        local noon = os.time{ year = 2026, month = 12, day = 7, hour = 12, min = 0 }
+        dash():setSleepMode("naps")
+        assert(dash():quietNight(night) and not dash():quietNight(noon), "naps: 11:30 PM should be quiet, noon not")
+        dash():setSleepMode("off")
+        assert(not dash():quietNight(night), "sleep off: nights should keep updating")
+    end)
+    step(0.1, "sleep mode schedules a nap", function()
+        dash().nap_fn = function(seconds) table.insert(naps, seconds); return seconds end
+        dash():setSleepMode("deep")
+        dash():switchTab("today")
+        dash().last_touch = 0
+        dash():maybeNap()
+        assert(dash().nap_blocker == nil, "unexpected nap blocker: " .. tostring(dash().nap_blocker))
+    end)
+    step(4, "night screen or day nap", function()
+        if dash().asleep_until then shot((n + 1) .. "b-sleeping") end
+        if #naps == 0 then dash().last_touch = 0; dash():maybeNap() end -- day: too close to the minute, retry
+    end)
+    step(5, "nap happened", function()
+        assert(#naps >= 1, "no nap happened (blocker: " .. tostring(dash().nap_blocker) .. ")")
+        local h = tonumber(os.date("%H"))
+        local night = (h >= 23 or h < 6) and dash():sleepMode() == "deep"
+        if night then
+            assert(naps[1] > 60, "deep sleep at night should last until 6 AM, got " .. naps[1])
+        else
+            assert(naps[1] <= 60, "nap should end at the next minute, got " .. naps[1])
+        end
+        logger.info("DASHTEST nap seconds", naps[1], dash():sleepMode(), night and "(night)" or "")
+        -- "naps" keeps the clock running at night: never more than a minute.
+        naps = {}
+        dash().asleep_until = nil
+        dash():setSleepMode("naps")
+        dash().last_touch = 0
+        wait_past_minute()
+        dash():doNap()
+        assert(naps[1] and naps[1] <= 60, "naps mode slept " .. tostring(naps[1]) .. " s")
+        assert(dash().asleep_until == nil, "naps mode should not show the night screen")
+    end)
+    step(1, "early wake keeps it awake", function()
+        dash().nap_fn = function() return 0 end -- simulates the power button waking it at once
+        dash().last_touch = 0
+        wait_past_minute()
+        dash():doNap()
+        assert(dash().asleep_until == nil, "night screen should clear after an early wake")
+        assert(dash():napBlocker() == "recently used", "expected to stay awake, got " .. tostring(dash():napBlocker()))
+        dash():setSleepMode("off")
+        dash().last_touch = 0
+        dash():maybeNap()
+        assert(dash().nap_blocker == "off", "sleep off should block naps")
+        dash().nap_fn = nil
+    end)
     step(1, "flip screen", function()
         dash():flip()
         assert(Screen:getWidth() > Screen:getHeight(), "not landscape after flip")
@@ -100,6 +205,8 @@ function Test:init()
     step(1, "rotation restored", function()
         assert(Screen:getRotationMode() == original_rotation,
             "rotation " .. tostring(Screen:getRotationMode()) .. " ~= original " .. tostring(original_rotation))
+        assert(G_reader_settings:readSetting("screensaver_type") == original_sleep_screen,
+            "sleep screen setting not restored: " .. tostring(G_reader_settings:readSetting("screensaver_type")))
         shot((n + 3) .. "-file-browser")
     end)
     step(1, "quit", function()

@@ -1,0 +1,63 @@
+name: CI
+
+# Runs on GitHub for every push to main and every pull request. Nothing here touches a Kindle.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Syntax, globals and Hindu calendar accuracy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lua tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq luajit lua5.4 >/dev/null
+
+      - name: Lua syntax
+        run: |
+          for f in $(git ls-files '*.lua'); do luac5.4 -p "$f" || exit 1; done
+          echo "All Lua files parse."
+
+      - name: No accidental global variables in the plugin
+        run: |
+          allowed='^(G_reader_settings|assert|collectgarbage|debug|dofile|error|getmetatable|io|ipairs|load|loadstring|math|next|os|pairs|pcall|print|rawget|rawset|require|select|setmetatable|string|table|tonumber|tostring|type|unpack|xpcall)$'
+          used=$(luac5.4 -l -p plugin/kindledash.koplugin/*.lua | grep -oE '(GET|SET)TABUP.*_ENV "[A-Za-z_][A-Za-z0-9_]*"' | grep -oE '"[^"]+"' | tr -d '"' | sort -u)
+          bad=$(echo "$used" | grep -vE "$allowed" || true)
+          if [ -n "$bad" ]; then echo "Unexpected globals: $bad"; exit 1; fi
+          echo "Globals used: $(echo $used)"
+
+      - name: Shell syntax
+        run: for f in scripts/*.sh tests/*.sh; do bash -n "$f" || exit 1; done
+
+      - name: Hindu calendar maths vs PyEphem (2026–2030)
+        run: |
+          python3 -m pip install --quiet ephem
+          python3 tests/validate_panchang.py
+
+  emulator:
+    name: Dashboard in headless KOReader
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run the emulator test (every tab, taps, phone editing, rotation)
+        env:
+          CONTAINER_ENGINE: docker
+        run: scripts/test-emulator.sh
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-screenshots
+          path: |
+            test-output/*.png
+            test-output/log.txt
+          if-no-files-found: ignore

@@ -10,7 +10,7 @@
 
   | Builder | Tab |
   | --- | --- |
-  | `pageToday` | clock + weather + quote, tasks + stock summary |
+  | `pageToday` | clock, weather, details (AQI, humidity, wind, sun, next holiday), quote; tasks, notes preview, stocks |
   | `pageCalendar` | month grid with tithi, holidays, legend; tap → `showDayDetails` |
   | `pageTasks` | tasks list (via `taskList`) |
   | `pageStocks` | price rows + `Sparkline` |
@@ -18,14 +18,19 @@
   | `pageNotes` | notes |
 
 - **Redrawing:** `redraw(mode)` rebuilds the page. The minute tick only refreshes widgets registered with `self:clock(widget, update_fn)` (the big clock, the header time) in their own rectangle. Every 30 ticks it does a `"full"` refresh to clear ghosting.
-- **Storage:** `self:get(key, default)` / `self:put(key, value)` wrap `LuaSettings` (`koreader/settings/kindledash.lua`). Keys: `tasks`, `notes`, `weather`, `stocks`, `symbols`, `location`, `tab`, `autostart`, `clock24`, `wifi_off`, `flip`, `panchang_en`. Holidays live in their own file, `settings/kindledash_holidays.lua`.
+- **Storage:** `self:get(key, default)` / `self:put(key, value)` wrap `LuaSettings` (`koreader/settings/kindledash.lua`). Keys: `tasks`, `notes`, `weather`, `air`, `stocks`, `symbols`, `location`, `tab`, `autostart`, `clock24`, `wifi_off`, `flip`, `panchang_en`, `sleep_mode`, `saved_sleep_screen`. Holidays live in their own file, `settings/kindledash_holidays.lua`.
+- **Version:** `_meta.lua` has `version`; `VERSION` in `main.lua` reads it for the gear title and the menu.
 - **Updates:** `updateIfDue(manual, only)` works out which jobs are due (`weatherDue`, `stocksDue` using the trading session Yahoo reports), then:
   1. connects (switching Wi-Fi on in power-save mode);
   2. runs one request per UI tick, so taps still work;
   3. switches Wi-Fi off again (`wifi_off` skips this while `/tmp/dropbear_koreader.pid` is alive);
   4. redraws.
 
-  Failures back off for 10 minutes (`RETRY_AFTER`).
+  Failures back off for 10 minutes (`RETRY_AFTER`). With sleep mode on, nothing updates automatically from 11 PM to 6 AM (`quietNight`).
+- **Air quality:** `fetchAir()` (part of the weather job) asks Open-Meteo's air-quality API for the last 24 hours of pollutants. It averages each over its CPCB window (24 h; 8 h for O₃ and CO), maps it to a sub-index with the `CPCB` table, and stores the highest as `air.aqi` with its `category` and `dominant` pollutant.
+- **Sleep mode:** `maybeNap()` → `napBlocker()` → `doNap()` → `kernel_nap(seconds)`, which sets the RTC wake alarm (`/sys/class/rtc/rtc1/wakealarm` on a PW4) and writes `mem` to `/sys/power/state`. The call returns after the wake-up, and the minute tick then runs. `/tmp/kindledash-naps.log` records naps, early wakes and blockers.
+- **Phone editing:** `phone.lua` is loaded on demand. It serves plain HTML forms on port 8686 through KOReader's `SimpleTCPServer`, polled by `UIManager:insertZMQ`. Every URL starts with a random code; the server stops after 15 idle minutes, 20 bad codes, or Stop. On a Kindle it adds and removes an iptables rule for the port.
+- **Kindle status bar:** on firmware 5.16+, `pause_status_bar()` pauses `JunoStatusBarDriver` while the dashboard is open, so its clock doesn't draw over the dashboard (see `AGENTS.md`).
 - **Hindu calendar:** `panchang.lua` is pure Lua (no KOReader dependencies).
   - **Positions:** Sun from Meeus ch. 25; Moon from the main terms of Meeus ch. 47 (table 47.A).
   - **Sunrise:** −0.833° altitude.
@@ -82,7 +87,6 @@ Ideas from [kairothq/kindle-trmnl's catalog](https://github.com/kairothq/kindle-
 - a habit tracker;
 - a countdown;
 - GitHub contributions;
-- an air-quality index (Open-Meteo has a free AQI API);
 - an ICS calendar feed on the Calendar tab (enter the secret URL on the Kindle, not in this repo).
 
 ## Testing without the Kindle
@@ -94,7 +98,24 @@ Ideas from [kairothq/kindle-trmnl's catalog](https://github.com/kairothq/kindle-
 - a clock tick, a task toggle, the full task list and flipping the screen all work;
 - closing restores the original rotation.
 
+It also checks:
+- AQI and a `USD/INR` currency pair arrive (skipped offline);
+- the forecast starts today even when the data starts yesterday;
+- phone editing end to end: a `curl` "phone" inside the container loads the page, adds a task, edits notes, gets 403 for a wrong code, and presses Stop;
+- sleep mode: nights are clock-only, nap lengths for both modes, early wake, Off blocks naps (with a fake nap function, nothing suspends);
+- KOReader's sleep-screen setting is restored on close.
+
 It prints PASS/FAIL per step and saves screenshots to `test-output/`.
+
+## CI and releases
+
+`.github/workflows/ci.yml` runs on every push and pull request:
+- Lua syntax and the globals allow-list;
+- `bash -n` on the scripts;
+- `tests/validate_panchang.py`;
+- `scripts/test-emulator.sh` with Docker. The screenshots and log are uploaded as the `emulator-screenshots` artifact.
+
+To release: bump `version` in `_meta.lua`, commit, run `scripts/release.sh`, and push the commit and tag. `.github/workflows/release.yml` checks the tag matches `_meta.lua` and publishes a GitHub Release with `kindledash.koplugin.zip` (without `defaults.lua`).
 
 Options:
 
@@ -114,3 +135,5 @@ scripts/screenshot.sh                                                # what's on
 
 - **SSH needs Wi-Fi.** In power-save mode, the dashboard leaves Wi-Fi on while KOReader's SSH server is running. If SSH was stopped, Wi-Fi is only on briefly during updates: start the SSH server from KOReader (close the dashboard first), or untick *Turn Wi-Fi off between updates*.
 - **Restart after deploying.** KOReader loads plugins only at start-up: after deploying, restart KOReader (☰ → Exit → Restart KOReader).
+- **Something broke after a deploy?** `scripts/rollback.sh` swaps back to the previous version; `scripts/deploy.sh v1.0.0` installs any tagged version.
+- **Sleep mode:** `scripts/kindle-ssh.sh 'cat /tmp/kindledash-naps.log'`. While SSH is running the Kindle never naps, so to watch real naps, stop the SSH server and read the log afterwards.
