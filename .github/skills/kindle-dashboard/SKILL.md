@@ -34,7 +34,8 @@ If USB is needed and the computer doesn't see the Kindle, suspect a charge-only 
    - add it to `TABS` and an icon to `ICON`;
    - write `Dash:pageX(cw, ch)`;
    - register it in `buildPage()` (`builders`, `titles`);
-   - add its id to the tab list in `tests/dashtest.koplugin/main.lua`.
+   - add its id to the tab list in `tests/dashtest.koplugin/main.lua`, and update the swipe-order assertions there (`TABS` order is the swipe order, wrapping at the ends).
+   - Builders get `cw`, which is wider when the tab bar is hidden (the default): test the layout in both tab bar modes.
 3. **New data:**
    - `fetchX()` returns a plain table; store it with `self:put("x", data)`;
    - add `xDue(now)` with a conservative interval and a job in `updateIfDue`.
@@ -46,6 +47,7 @@ If USB is needed and the computer doesn't see the Kindle, suspect a charge-only 
    - Grays: `BLACK`, `DARK`, `LIGHT`, `SHADE`.
    - Call `resetLayout()` after inserting into a group you've already measured.
 5. **Settings:** add a menu entry in `addToMainMenu` and, if it's handy on the device, in `showControls`. Document new keys in `AGENTS.md` and `docs/development.md`.
+   - **Gestures:** `view.handleEvent` in `Dash:show()` sees every gesture first. It records `last_touch` (the awake window), handles horizontal swipes (`onTabSwipe`) and, while the transient tab bar is open, swallows taps so they never reach the page underneath. Anything that must keep the Kindle awake belongs in `napBlocker()`; any new timer must be cancelled in `stopTimers()` / `onSuspend()` / close.
 6. **Verify:** run the checklist in `AGENTS.md`. Always **open the screenshots** and check:
    - text clipping or overlap;
    - vertical alignment;
@@ -75,11 +77,12 @@ Here `<ko>` is `.cache/koreader-*/lib/koreader` after one emulator run.
 | Upside down | Gear → Flip screen |
 | Ghosting | A full refresh happens every 30 minutes; tab switches use partial `ui` refreshes |
 | Sleeps or screensaver appears | `setAwake` must run on show and resume; check KOReader's autosuspend settings |
-| Sleep mode doesn't sleep, or sleeps too much | `scripts/kindle-ssh.sh 'cat /tmp/kindledash-naps.log'` lists each nap, early wake and why it stayed awake. While you're connected over SSH it never naps (by design) |
+| Sleep mode doesn't sleep, or sleeps too much | `scripts/kindle-ssh.sh 'cat /tmp/kindledash-naps.log'` lists each nap, early wake and why it stayed awake. While KOReader's SSH server is running it never naps (by design; the log says "SSH server running"); to observe real naps, stop SSH, use the Kindle, then start SSH again and read the log. An open transient tab bar ("tab bar open") and the 2-minute window after a tap or swipe ("recently used") also block naps; Always shown does not |
+| No tab bar / can't switch tabs | The tab bar is hidden by default: tap the **›** handle at the left edge, swipe right from the very left edge, or swipe left/right anywhere else. Gear → Tab bar → Always shown restores the fixed rail. A touch doesn't wake a suspended Kindle; the next minute's wake (or the power button) does |
 | Clock is a minute off | The Kindle's time zone is a made-up offset (`cat /var/local/system/tzVar` shows e.g. `GMT+05:29`). Run `scripts/set-timezone.sh [+HH:MM]`, then restart KOReader. `--restore` puts the original back |
 | A sideways clock appears in a corner | The firmware 5.16+ status bar (`JunoStatusBarDriver`) is drawing; the dashboard pauses it while open. Check `cat /tmp/kindledash-statusbar-paused` (KOReader's PID) and `grep State /proc/$(pidof JunoStatusBarDriver)/status` (`T` = paused) |
 | Phone page doesn't load | Phone and Kindle must be on the same Wi-Fi (no guest network or client isolation). Port 8686 is opened with iptables only while editing. Look for `kindledash: phone editing` lines in `crash.log` |
-| A deploy broke something | `scripts/rollback.sh` (swaps back to the previous deploy), restart KOReader, then fix in the emulator |
+| A deploy broke something | `scripts/rollback.sh` (swaps the Kindle's current and backup plugin; run again to undo), restart KOReader, then fix in the emulator |
 
 Useful commands:
 - `scripts/screenshot.sh` shows what the user sees.
@@ -114,7 +117,7 @@ Pipe files with `scripts/kindle-ssh.sh 'cat > /tmp/x.lua' < x.lua`.
 6. **Version and tag:**
    1. bump `version` in `plugin/kindledash.koplugin/_meta.lua` (semantic versioning) and commit;
    2. `scripts/release.sh` creates the tag `v<version>` after checking the tree is clean;
-   3. push the commit and the tag. `release.yml` checks the tag matches `_meta.lua`, zips the plugin without `defaults.lua` and publishes the GitHub Release;
+   3. push the commit and the tag **from the checkout that holds the release commit** (check `git log -1 --oneline` and `git status` there first; a worktree's branch may not be in the main checkout's `main`), e.g. `git push origin HEAD:main` then `git push origin v<version>`. `release.yml` checks the tag matches `_meta.lua`, zips the plugin without `defaults.lua` and publishes the GitHub Release (marked Latest only if it's the newest version);
    4. check the Actions tab: CI must pass, and the release must list `kindledash.koplugin.zip`.
 
-   Pushing workflow files needs a token with the **Workflows** permission as well as **Contents**.
+   Check the tag doesn't already exist first: `git tag -l v<version>` and `git ls-remote --tags origin v<version>`. Pushing workflow files needs a token with the **Workflows** permission as well as **Contents**. Never put a token in a remote URL, script or file in the repo.

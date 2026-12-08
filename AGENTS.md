@@ -6,7 +6,7 @@ Read this first. It's everything you need to understand, change, test, deploy an
 
 A **self-contained e-ink dashboard for a jailbroken Kindle**, written as a **KOReader plugin** in Lua.
 - **Runs on the Kindle:** no server and no companion computer.
-- **Layout:** landscape, with a tab rail on the left: **Today, Calendar, Tasks, Stocks, Weather, Notes**.
+- **Layout:** landscape, with six tabs: **Today, Calendar, Tasks, Stocks, Weather, Notes**.
   - Hidden by default (full-width content); tap **›** or swipe right from the left edge to reveal the overlay for 10 seconds. Gear → Tab bar → Always shown restores the fixed rail. Left/right swipes elsewhere switch tabs cyclically; Calendar arrows change months.
 - **Network:** fetches over HTTPS on a battery-friendly schedule:
   - weather and air quality (shown as India's CPCB AQI) from Open-Meteo;
@@ -93,7 +93,7 @@ luac -p plugin/kindledash.koplugin/*.lua   # quick syntax check (Lua 5.4 luac is
   - Closing restores the rotation and Wi-Fi state.
   - Holding any empty area closes it, as does gear → Close dashboard.
 - **Building pages:**
-  - `buildPage()` builds `buildRail` (tabs), `buildHeader` (title, subtitle, time, Wi-Fi, battery, gear → `showControls`) and one `pageX(cw, ch)` builder: `pageToday`, `pageCalendar`, `pageTasks`, `pageStocks`, `pageWeather`, `pageNotes`.
+  - `buildPage()` builds `buildRail` (tabs: a fixed column when `tab_bar` is `"always"`, otherwise an `OverlapGroup` overlay or the **›** handle), `buildHeader` (title, subtitle, time, Wi-Fi, battery, gear → `showControls`) and one `pageX(cw, ch)` builder: `pageToday`, `pageCalendar`, `pageTasks`, `pageStocks`, `pageWeather`, `pageNotes`.
   - `redraw(mode)` rebuilds everything; it's cheap.
   - `tab_bar` is `"hidden"` (default) or `"always"`. Transient `rail_open` is part of the page, survives redraws, blocks naps, and closes on selection/outside tap/timeout/suspend/close. `rail_task` is cancelled when hidden. The permanent rail does not block naps.
 - **Timers:**
@@ -112,7 +112,7 @@ luac -p plugin/kindledash.koplugin/*.lua   # quick syntax check (Lua 5.4 luac is
 - **Stocks:** `fetchQuote` reads Yahoo's chart `meta`; currency pairs (`instrumentType == "CURRENCY"`) get `label = "USD/INR"`. `parse_symbols` turns a typed `USD/INR` into Yahoo's `USDINR=X`; `symbolsText()` shows it back the same way. `stocksDue` also fires when the symbol list changes.
 - **Forecast days:** use `forecast()`, never `weather.days[1]`: Open-Meteo's daily list can start with yesterday just after local midnight.
 - **Sleep mode** (`sleep_mode`: `off` / `naps` / `deep`):
-  - `maybeNap()` runs after each tick and update; `napBlocker()` says why not (off, charging, SSH server running, phone editing, updating, dialog open, touched in the last `AWAKE_AFTER_TOUCH` s).
+  - `maybeNap()` runs after each tick and update; `napBlocker()` says why not (off, charging, SSH server running, phone editing, updating, transient tab bar open, dialog open, touched in the last `AWAKE_AFTER_TOUCH` s).
   - `doNap()` sleeps until the next minute (`naps`, and `deep` by day) or until 06:00 (`deep` at night, showing "Sleeping until …"). `kernel_nap(s)` writes the RTC `wakealarm` and `mem` to `/sys/power/state`; `os.execute` returns on wake-up.
   - Waking early (power button) counts as a touch. Tests inject `self.nap_fn` instead of really suspending.
   - While the dashboard is open, KOReader's sleep screen is "leave as is" (`useLeaveAsIsSleepScreen`; the user's setting is restored on close).

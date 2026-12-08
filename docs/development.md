@@ -6,7 +6,7 @@
 
 - **Start-up:** it opens itself once per KOReader launch (`autostart`, on by default). The menu entry lives under tools → **Dashboard**. The Dispatcher action `kindledash_show` lets you bind it to a gesture.
 - **Landscape:** `Dash:show()` remembers the current rotation, then broadcasts `SetRotationMode` so the file browser underneath re-lays itself out too. It creates a full-screen `InputContainer` (`self.view`). Closing restores the rotation. `flip` switches between clockwise and counter-clockwise.
-- **Tabs:** `TABS` lists the rail entries. `buildPage()` draws the rail (`buildRail`), the header (`buildHeader`: title, subtitle, time, Wi-Fi, battery, gear) and the active page. Each builder `pageX(cw, ch)` gets the content width and height:
+- **Tabs:** `TABS` lists the tab bar entries (in swipe order). `buildPage()` draws the tab bar (`buildRail`; see **Tab bar** below), the header (`buildHeader`: title, subtitle, time, Wi-Fi, battery, gear) and the active page. Each builder `pageX(cw, ch)` gets the content width and height:
 
   | Builder | Tab |
   | --- | --- |
@@ -29,7 +29,7 @@
 
   Failures back off for 10 minutes (`RETRY_AFTER`). With sleep mode on, nothing updates automatically from 11 PM to 6 AM (`quietNight`).
 - **Air quality:** `fetchAir()` (part of the weather job) asks Open-Meteo's air-quality API for the last 24 hours of pollutants. It averages each over its CPCB window (24 h; 8 h for O₃ and CO), maps it to a sub-index with the `CPCB` table, and stores the highest as `air.aqi` with its `category` and `dominant` pollutant.
-- **Sleep mode:** `maybeNap()` → `napBlocker()` → `doNap()` → `kernel_nap(seconds)`, which sets the RTC wake alarm (`/sys/class/rtc/rtc1/wakealarm` on a PW4) and writes `mem` to `/sys/power/state`. The call returns after the wake-up, and the minute tick then runs. `/tmp/kindledash-naps.log` records naps, early wakes and blockers.
+- **Sleep mode:** `maybeNap()` → `napBlocker()` → `doNap()` → `kernel_nap(seconds)`, which sets the RTC wake alarm (`/sys/class/rtc/rtc1/wakealarm` on a PW4) and writes `mem` to `/sys/power/state`. The call returns after the wake-up, and the minute tick then runs. `/tmp/kindledash-naps.log` records naps, early wakes and blockers. Blockers include a running SSH server and an open transient tab bar, so with SSH on the log shows "SSH server running" rather than naps.
 - **Phone editing:** `phone.lua` is loaded on demand. It serves plain HTML forms on port 8686 through KOReader's `SimpleTCPServer`, polled by `UIManager:insertZMQ`. Every URL starts with a random code; the server stops after 15 idle minutes, 20 bad codes, or Stop. On a Kindle it adds and removes an iptables rule for the port.
 - **Kindle status bar:** on firmware 5.16+, `pause_status_bar()` pauses `JunoStatusBarDriver` while the dashboard is open, so its clock doesn't draw over the dashboard (see `AGENTS.md`).
 - **Hindu calendar:** `panchang.lua` is pure Lua (no KOReader dependencies).

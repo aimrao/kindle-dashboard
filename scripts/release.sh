@@ -14,4 +14,4 @@ TAG="v$VERSION"
 if [ -n "$(git status --porcelain)" ]; then echo "Commit your changes first." >&2; exit 1; fi
 if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then echo "$TAG already exists; bump the version in _meta.lua." >&2; exit 1; fi
 git tag -a "$TAG" -m "Kindle Dashboard $VERSION"
-echo "Tagged $TAG. Push it with the commit, e.g.: git push origin main $TAG"
+echo "Tagged $TAG on $(git rev-parse --short HEAD). Push this commit and the tag, e.g.: git push origin HEAD:main $TAG"
