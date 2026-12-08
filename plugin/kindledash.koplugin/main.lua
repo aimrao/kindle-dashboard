@@ -845,7 +845,16 @@ function Dash:doNap()
         self.asleep_until = nil
         self:redraw("full")
     end
-    -- The minute tick is now due and runs next; it schedules the following nap.
+    -- KOReader's timers use a monotonic clock that stops during suspend, so the minute tick
+    -- still looks a minute away. Run it now if its minute has come, else re-arm it on wall time.
+    if self.view then
+        if os.time() >= target then
+            UIManager:unschedule(self.tick_task)
+            UIManager:nextTick(self.tick_task)
+        else
+            self:scheduleTick()
+        end
+    end
 end
 
 function Dash:setSleepMode(mode)

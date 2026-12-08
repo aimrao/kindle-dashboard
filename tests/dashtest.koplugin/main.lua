@@ -5,6 +5,7 @@ local UIManager = require("ui/uimanager")
 local Device = require("device")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local logger = require("logger")
+local time = require("ui/time")
 local Screen = Device.screen
 
 local Test = WidgetContainer:extend{ name = "dashtest", is_doc_only = false }
@@ -178,6 +179,26 @@ function Test:init()
         dash():doNap()
         assert(naps[1] and naps[1] <= 60, "naps mode slept " .. tostring(naps[1]) .. " s")
         assert(dash().asleep_until == nil, "naps mode should not show the night screen")
+    end)
+    step(1, "clock ticks right after a suspend", function()
+        -- On the Kindle, wall time moves on during a nap but KOReader's timer clock does not.
+        local real_time = os.time
+        dash().nap_fn = function(seconds)
+            os.time = function(t) if t then return real_time(t) end return real_time() + seconds end
+            return seconds
+        end
+        dash().last_touch = 0
+        wait_past_minute()
+        dash():scheduleTick()
+        local ok, err = pcall(dash().doNap, dash())
+        os.time = real_time
+        dash().nap_fn = function(seconds) table.insert(naps, seconds); return seconds end
+        assert(ok, err)
+        local due
+        for _, task in ipairs(UIManager._task_queue) do
+            if task.action == dash().tick_task then due = time.to_s(task.time - time.now()) end
+        end
+        assert(due and due <= 1, "clock tick should run at once after waking, due in " .. tostring(due))
     end)
     step(1, "early wake keeps it awake", function()
         dash().nap_fn = function() return 0 end -- simulates the power button waking it at once
