@@ -62,7 +62,7 @@ Gear → **Sleep**, or the KOReader menu → Dashboard → **Sleep**:
 | **Between clock updates, and all night** | The same by day; from 11 PM it shows "Sleeping until 6:00 AM" and sleeps straight through, with the clock stopped |
 
 - Press the power button to use it. It stays awake for 2 minutes after you last touch it, then sleeps again.
-- It never sleeps while charging, while the SSH server or phone editing is running, while a dialog or transient tab bar is open, or during an update. A permanently shown tab bar does not block sleep. Taps and swipes restart the 2-minute awake window; whether a touch wakes a suspended Kindle depends on the device (not verified on the PW4); the next minute's wake or the power button always does.
+- It never sleeps while charging, while the SSH server or phone editing is running, while a dialog or transient tab bar is open, or during an update. A permanently shown tab bar does not block sleep. Taps and swipes restart the 2-minute awake window; whether a touch wakes a suspended Kindle depends on the device (not verified on the PW4); it wakes at its next scheduled alarm (normally the next minute; 06:00 at night in deep mode) or with the power button.
 - How it works: the same approach as TRMNL's Kindle client. It sets the Kindle's real-time-clock alarm and suspends to RAM; the e-ink keeps the dashboard on screen. `/tmp/kindledash-naps.log` on the Kindle records each nap.
 
 ## Edit from your phone
