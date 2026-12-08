@@ -18,7 +18,7 @@
   | `pageNotes` | notes |
 
 - **Redrawing:** `redraw(mode)` rebuilds the page. The minute tick only refreshes widgets registered with `self:clock(widget, update_fn)` (the big clock, the header time) in their own rectangle. Every 30 ticks it does a `"full"` refresh to clear ghosting.
-- **Tab bar:** `tab_bar` is `"hidden"` by default or `"always"` for the original fixed rail. Hidden pages reclaim the rail and divider width. The left-edge handle or an eastward swipe starting within 36 design pixels reveals `buildRail()` in the same page's `OverlapGroup`. `view.handleEvent` intercepts overlay taps before child propagation to prevent click-through. Other horizontal swipes switch tabs cyclically; calendar months use arrows. `rail_open` survives page rebuilds, ticks and midnight; `rail_task` hides it after 10 seconds and is cancelled on selection, mode change, suspend or close. Only the transient rail blocks naps. All gestures mark activity through the existing 120-second awake window; this is not touch-to-wake from kernel suspend.
+- **Tab bar:** `tab_bar` is `"hidden"` by default or `"always"` for the original fixed rail. Hidden pages reclaim the rail and divider width. The left-edge handle or an eastward swipe starting within 36 design pixels reveals `buildRail()` in the same page's `OverlapGroup`. `view.handleEvent` intercepts overlay taps before child propagation to prevent click-through. Other horizontal swipes switch tabs cyclically; calendar months use arrows. `rail_open` survives page rebuilds, ticks and midnight; `rail_task` hides it after 10 seconds and is cancelled on selection, mode change, suspend or close. Only the transient rail blocks naps. All gestures mark activity through the existing 120-second awake window; it does not rely on touch waking the Kindle from kernel suspend (device-dependent and unverified on the PW4).
 - **Storage:** `self:get(key, default)` / `self:put(key, value)` wrap `LuaSettings` (`koreader/settings/kindledash.lua`). Keys: `tasks`, `notes`, `weather`, `air`, `stocks`, `symbols`, `location`, `tab`, `tab_bar`, `autostart`, `clock24`, `wifi_off`, `flip`, `panchang_en`, `sleep_mode`, `saved_sleep_screen`. Holidays live in their own file, `settings/kindledash_holidays.lua`.
 - **Version:** `_meta.lua` has `version`; `VERSION` in `main.lua` reads it for the gear title and the menu.
 - **Updates:** `updateIfDue(manual, only)` works out which jobs are due (`weatherDue`, `stocksDue` using the trading session Yahoo reports), then:
@@ -117,7 +117,7 @@ It prints PASS/FAIL per step and saves screenshots to `test-output/`.
 - `tests/validate_panchang.py`;
 - `scripts/test-emulator.sh` with Docker. The screenshots and log are uploaded as the `emulator-screenshots` artifact.
 
-To release: bump `version` in `_meta.lua`, commit, run `scripts/release.sh`, and push the commit and tag. `.github/workflows/release.yml` checks the tag matches `_meta.lua` and publishes a GitHub Release with `kindledash.koplugin.zip` (without `defaults.lua`).
+To release: bump `version` in `_meta.lua`, commit, run `scripts/release.sh`, and push the commit and tag. `.github/workflows/release.yml` checks the tag matches `_meta.lua` and publishes a GitHub Release with `kindledash-v<version>.zip` (the `kindledash.koplugin/` folder, without `defaults.lua`).
 
 Options:
 
