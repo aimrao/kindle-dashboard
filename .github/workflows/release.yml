@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # all tags, to tell whether this is the newest version
 
       - name: Check the plugin version matches the tag
         run: |
@@ -33,7 +35,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Re-pushing an older tag must not take "Latest" from a newer release.
+          newest=$(git tag -l 'v*' --sort=-v:refname | head -1)
+          latest=$([ "$newest" = "$GITHUB_REF_NAME" ] && echo true || echo false)
           gh release create "$GITHUB_REF_NAME" "dist/kindledash-${GITHUB_REF_NAME}.zip" \
             --title "Kindle Dashboard ${GITHUB_REF_NAME#v}" \
             --notes "Install: unzip and copy the \`kindledash.koplugin\` folder into \`koreader/plugins/\` on the Kindle (USB), or run \`scripts/deploy.sh ${GITHUB_REF_NAME}\` from a clone. Then restart KOReader." \
-            --generate-notes
+            --generate-notes --latest="$latest"
