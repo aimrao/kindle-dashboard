@@ -15,8 +15,12 @@ This repository has everything: the jailbreak and setup guide, the plugin, deplo
 | ![Weather](docs/img/weather.png) | ![Day details](docs/img/day-details.png) |
 | **Edit from your phone** | **Sleeping all night** (optional mode) |
 | ![Edit from your phone](docs/img/phone.png) | ![Sleeping until 6 AM](docs/img/sleeping.png) |
+| **Tab bar (revealed)** | **Always shown** (optional) |
+| ![Tab bar overlay](docs/img/tab-bar.png) | ![Always-shown tab bar](docs/img/tab-bar-always.png) |
 
-The tabs on the left edge switch screens:
+The tab bar is **Hidden** by default so content uses the extra width. Tap the **›** handle or swipe right from the left edge to reveal it over the page. Selecting a tab, tapping outside, or waiting 10 seconds closes it. Swipe left/right elsewhere to switch to the next/previous tab (wrapping at the ends); Calendar's arrows still change months. Gear → **Tab bar** switches between **Hidden** and **Always shown**, the original fixed-rail layout.
+
+The tabs switch screens:
 
 | Tab | Shows |
 | --- | --- |
@@ -58,7 +62,7 @@ Gear → **Sleep**, or the KOReader menu → Dashboard → **Sleep**:
 | **Between clock updates, and all night** | The same by day; from 11 PM it shows "Sleeping until 6:00 AM" and sleeps straight through, with the clock stopped |
 
 - Press the power button to use it. It stays awake for 2 minutes after you last touch it, then sleeps again.
-- It never sleeps while charging, while the SSH server or phone editing is running, while a dialog is open, or during an update.
+- It never sleeps while charging, while the SSH server or phone editing is running, while a dialog or transient tab bar is open, or during an update. A permanently shown tab bar does not block sleep. Taps and swipes restart the 2-minute awake window; touch alone does not wake a suspended Kindle.
 - How it works: the same approach as TRMNL's Kindle client. It sets the Kindle's real-time-clock alarm and suspends to RAM; the e-ink keeps the dashboard on screen. `/tmp/kindledash-naps.log` on the Kindle records each nap.
 
 ## Edit from your phone
@@ -89,8 +93,8 @@ It opens automatically when KOReader starts, turning the screen to landscape, an
 
 | To do this | Do this |
 | --- | --- |
-| Switch screens | Tap a tab on the left |
-| Options | Tap the gear (top right): Refresh now, Edit from phone, Edit stocks, Weather location, Wi-Fi mode, Sleep, Flip screen, Close |
+| Switch screens | Swipe left/right, or tap **›** (or swipe right from the left edge), then tap a tab |
+| Options | Tap the gear (top right): Refresh now, Edit from phone, Tab bar, Edit stocks, Weather location, Wi-Fi mode, Sleep, Flip screen, Close |
 | Close | Gear → **Close dashboard**, or hold any empty area |
 | Reopen | KOReader top menu → tools (wrench) → **Dashboard → Open dashboard** |
 | Change stocks | Gear → **Edit stocks**, e.g. `IBM, AAPL, RELIANCE.NS, ^GSPC, USD/INR` (any Yahoo Finance symbol; `USD/INR`-style currency pairs too) |
@@ -99,6 +103,7 @@ It opens automatically when KOReader starts, turning the screen to landscape, an
 The **Dashboard** menu in KOReader also has:
 - Edit from phone
 - Version
+- Tab bar: Hidden / Always shown
 - Open when KOReader starts
 - Stocks
 - Weather location

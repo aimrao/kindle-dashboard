@@ -7,6 +7,7 @@ Read this first. It's everything you need to understand, change, test, deploy an
 A **self-contained e-ink dashboard for a jailbroken Kindle**, written as a **KOReader plugin** in Lua.
 - **Runs on the Kindle:** no server and no companion computer.
 - **Layout:** landscape, with a tab rail on the left: **Today, Calendar, Tasks, Stocks, Weather, Notes**.
+  - Hidden by default (full-width content); tap **›** or swipe right from the left edge to reveal the overlay for 10 seconds. Gear → Tab bar → Always shown restores the fixed rail. Left/right swipes elsewhere switch tabs cyclically; Calendar arrows change months.
 - **Network:** fetches over HTTPS on a battery-friendly schedule:
   - weather and air quality (shown as India's CPCB AQI) from Open-Meteo;
   - stocks, indices and currency pairs from Yahoo Finance;
@@ -94,6 +95,7 @@ luac -p plugin/kindledash.koplugin/*.lua   # quick syntax check (Lua 5.4 luac is
 - **Building pages:**
   - `buildPage()` builds `buildRail` (tabs), `buildHeader` (title, subtitle, time, Wi-Fi, battery, gear → `showControls`) and one `pageX(cw, ch)` builder: `pageToday`, `pageCalendar`, `pageTasks`, `pageStocks`, `pageWeather`, `pageNotes`.
   - `redraw(mode)` rebuilds everything; it's cheap.
+  - `tab_bar` is `"hidden"` (default) or `"always"`. Transient `rail_open` is part of the page, survives redraws, blocks naps, and closes on selection/outside tap/timeout/suspend/close. `rail_task` is cancelled when hidden. The permanent rail does not block naps.
 - **Timers:**
   - Each minute `onTick` updates only the widgets registered with `self:clock(widget, update)`, refreshing just their rectangle.
   - Every 30 ticks it does a `"full"` refresh to clear ghosting.
@@ -116,7 +118,7 @@ luac -p plugin/kindledash.koplugin/*.lua   # quick syntax check (Lua 5.4 luac is
   - While the dashboard is open, KOReader's sleep screen is "leave as is" (`useLeaveAsIsSleepScreen`; the user's setting is restored on close).
 - **Kindle status bar:** firmware 5.16+ runs `JunoStatusBarDriver`, which draws its own clock over KOReader every minute. `pause_status_bar(true)` SIGSTOPs it while the dashboard is open and SIGCONTs it on close. A watchdog shell resumes it if KOReader exits or crashes (a flag file holds the owning KOReader PID).
 - **Phone editing:** `showPhoneEdit()` loads `phone.lua`, which listens on port 8686 (iptables opened on the Kindle only while running) through `UIManager:insertZMQ`. The URL path holds a random 8-character code. It stops after 15 minutes without changes, after 20 wrong codes, or with Stop. Wi-Fi stays on and naps are blocked meanwhile.
-- **Storage:** `self:get/put` → `LuaSettings` in `koreader/settings/kindledash.lua`. Keys: `tasks`, `notes`, `weather`, `air`, `stocks`, `symbols`, `location`, `tab`, `autostart`, `clock24`, `wifi_off`, `flip`, `panchang_en`, `sleep_mode`, `saved_sleep_screen`. Holidays are cached separately in `kindledash_holidays.lua`.
+- **Storage:** `self:get/put` → `LuaSettings` in `koreader/settings/kindledash.lua`. Keys: `tasks`, `notes`, `weather`, `air`, `stocks`, `symbols`, `location`, `tab`, `tab_bar`, `autostart`, `clock24`, `wifi_off`, `flip`, `panchang_en`, `sleep_mode`, `saved_sleep_screen`. Holidays are cached separately in `kindledash_holidays.lua`.
 - **Personal defaults:** `defaults.lua` (git-ignored, from `defaults.example.lua`) can set `location`, `symbols` and `sleep_mode`. Stored settings win over it.
 - **Panchang:** `Dash:panchangDay(y, m, d)` (memoised) → `panchang.lua` `P.day(...)` returns:
   - `tithi`: 1–30 at sunrise;

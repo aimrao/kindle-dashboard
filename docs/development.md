@@ -18,7 +18,8 @@
   | `pageNotes` | notes |
 
 - **Redrawing:** `redraw(mode)` rebuilds the page. The minute tick only refreshes widgets registered with `self:clock(widget, update_fn)` (the big clock, the header time) in their own rectangle. Every 30 ticks it does a `"full"` refresh to clear ghosting.
-- **Storage:** `self:get(key, default)` / `self:put(key, value)` wrap `LuaSettings` (`koreader/settings/kindledash.lua`). Keys: `tasks`, `notes`, `weather`, `air`, `stocks`, `symbols`, `location`, `tab`, `autostart`, `clock24`, `wifi_off`, `flip`, `panchang_en`, `sleep_mode`, `saved_sleep_screen`. Holidays live in their own file, `settings/kindledash_holidays.lua`.
+- **Tab bar:** `tab_bar` is `"hidden"` by default or `"always"` for the original fixed rail. Hidden pages reclaim the rail and divider width. The left-edge handle or an eastward swipe starting within 36 design pixels reveals `buildRail()` in the same page's `OverlapGroup`. `view.handleEvent` intercepts overlay taps before child propagation to prevent click-through. Other horizontal swipes switch tabs cyclically; calendar months use arrows. `rail_open` survives page rebuilds, ticks and midnight; `rail_task` hides it after 10 seconds and is cancelled on selection, mode change, suspend or close. Only the transient rail blocks naps. All gestures mark activity through the existing 120-second awake window; this is not touch-to-wake from kernel suspend.
+- **Storage:** `self:get(key, default)` / `self:put(key, value)` wrap `LuaSettings` (`koreader/settings/kindledash.lua`). Keys: `tasks`, `notes`, `weather`, `air`, `stocks`, `symbols`, `location`, `tab`, `tab_bar`, `autostart`, `clock24`, `wifi_off`, `flip`, `panchang_en`, `sleep_mode`, `saved_sleep_screen`. Holidays live in their own file, `settings/kindledash_holidays.lua`.
 - **Version:** `_meta.lua` has `version`; `VERSION` in `main.lua` reads it for the gear title and the menu.
 - **Updates:** `updateIfDue(manual, only)` works out which jobs are due (`weatherDue`, `stocksDue` using the trading session Yahoo reports), then:
   1. connects (switching Wi-Fi on in power-save mode);
@@ -103,6 +104,7 @@ It also checks:
 - the forecast starts today even when the data starts yesterday;
 - phone editing end to end: a `curl` "phone" inside the container loads the page, adds a task, edits notes, gets 403 for a wrong code, and presses Stop;
 - sleep mode: nights are clock-only, nap lengths for both modes, early wake, Off blocks naps (with a fake nap function, nothing suspends);
+- hidden rail: reclaimed width, handle/edge reveal, no extra window or tap-through, tab selection, cyclic swipes, auto-hide and timer cancellation, tick/full/midnight preservation, and transient versus permanent rail nap blockers;
 - KOReader's sleep-screen setting is restored on close.
 
 It prints PASS/FAIL per step and saves screenshots to `test-output/`.

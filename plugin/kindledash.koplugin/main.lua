@@ -67,6 +67,7 @@ local SLEEP_LABELS = {
     deep = _("Between clock updates, and all night"),
 }
 local MAX_SYMBOLS = 5
+local RAIL_TIMEOUT = 10
 
 local PLUGIN_DIR = debug.getinfo(1, "S").source:match("^@(.*/)") or "./"
 
@@ -516,6 +517,13 @@ function Dash:symbolsText()
 end
 function Dash:use24() return self:get("clock24", false) end
 function Dash:powerSave() return self:get("wifi_off", true) end
+function Dash:tabBarAlwaysShown() return self:get("tab_bar", "hidden") == "always" end
+
+function Dash:setTabBar(mode)
+    self:put("tab_bar", mode)
+    self:hideRail(false)
+    self:redraw("ui")
+end
 
 function Dash:addToMainMenu(menu_items)
     menu_items.kindledash = {
@@ -525,6 +533,21 @@ function Dash:addToMainMenu(menu_items)
             { text = _("Open dashboard"), callback = function() self:show() end },
             { text = _("Edit from phone"), callback = function() self:showPhoneEdit() end },
             { text = T(_("Version %1"), VERSION), enabled_func = function() return false end, separator = true },
+            {
+                text = _("Tab bar"),
+                sub_item_table = {
+                    {
+                        text = _("Hidden"), radio = true,
+                        checked_func = function() return not self:tabBarAlwaysShown() end,
+                        callback = function() self:setTabBar("hidden") end,
+                    },
+                    {
+                        text = _("Always shown"), radio = true,
+                        checked_func = function() return self:tabBarAlwaysShown() end,
+                        callback = function() self:setTabBar("always") end,
+                    },
+                },
+            },
             {
                 text = _("Open when KOReader starts"),
                 checked_func = function() return self:get("autostart", true) end,
@@ -630,11 +653,27 @@ function Dash:show()
         if event.handler == "onGesture" then
             self.last_touch = os.time()
             if self.nap_task then UIManager:unschedule(self.nap_task) end
+            local ges = event.args[1]
+            if ges.ges == "swipe" and self:onTabSwipe(ges) then return true end
+            -- Intercept before children: an overlay tap must never reach the page beneath it.
+            if self.rail_open then
+                if ges.ges == "tap" then
+                    if ges.pos.x < px(176) then
+                        self.rail_widget:handleEvent(event)
+                    else
+                        self:hideRail()
+                    end
+                elseif ges.ges == "hold" then
+                    self:close()
+                end
+                return true
+            end
         end
         return base_handle(v, event)
     end
     view.onDashClose = function() self:close(); return true end
     view.onCloseWidget = function()
+        self:hideRail(false)
         if self.phone then self.phone:stop("dashboard closed") end
         self:stopTimers()
         self.asleep_until = nil
@@ -671,6 +710,7 @@ end
 function Dash:onSuspend()
     if self.view and Device:isKindle() then nap_log("suspend (power button / KOReader sleep)") end
     self:stopTimers()
+    self:hideRail()
 end
 
 function Dash:onResume()
@@ -723,11 +763,48 @@ function Dash:redraw(mode)
 end
 
 function Dash:switchTab(id)
-    if self.tab == id then return end
+    local was_open = self.rail_open
+    self:hideRail(false)
+    if self.tab == id then
+        if was_open then self:redraw("ui") end
+        return
+    end
     self.tab = id
     self:put("tab", id)
     if id ~= "calendar" then self.month_offset = 0 end
     self:redraw("ui")
+end
+
+function Dash:showRail()
+    if not self.view or self:tabBarAlwaysShown() then return end
+    self:hideRail(false)
+    self.rail_open = true
+    self.rail_task = function() self:hideRail() end
+    UIManager:scheduleIn(RAIL_TIMEOUT, self.rail_task)
+    self:redraw("ui")
+end
+
+function Dash:hideRail(redraw)
+    if self.rail_task then UIManager:unschedule(self.rail_task) end
+    self.rail_task = nil
+    local was_open = self.rail_open
+    self.rail_open = nil
+    if was_open and redraw ~= false then self:redraw("ui") end
+end
+
+function Dash:onTabSwipe(ges)
+    if ges.direction ~= "east" and ges.direction ~= "west" then return end
+    if not self:tabBarAlwaysShown() and ges.direction == "east" and ges.pos.x < px(36) then
+        self:showRail()
+        return true
+    end
+    for i, tab in ipairs(TABS) do
+        if tab.id == self.tab then
+            local next_i = i + (ges.direction == "west" and 1 or -1)
+            self:switchTab(TABS[(next_i - 1) % #TABS + 1].id)
+            return true
+        end
+    end
 end
 
 function Dash:flip()
@@ -799,6 +876,7 @@ function Dash:napBlocker()
     if not self:canNap() then return "unsupported" end
     if self.fetching then return "updating" end
     if self.phone then return "phone editing" end
+    if self.rail_open then return "tab bar open" end
     if ssh_running() then return "SSH server running" end
     if Device:hasBattery() and Device:getPowerDevice():isCharging() then return "charging" end
     if os.time() - (self.last_touch or 0) < AWAKE_AFTER_TOUCH then return "recently used" end
@@ -937,6 +1015,9 @@ function Dash:showControls()
         buttons = {
             item(_("Refresh now"), function() self:updateIfDue(true) end),
             item(_("Edit from phone"), function() self:showPhoneEdit() end),
+            item(self:tabBarAlwaysShown() and _("Tab bar: Always shown") or _("Tab bar: Hidden"), function()
+                self:setTabBar(self:tabBarAlwaysShown() and "hidden" or "always")
+            end),
             item(T(_("Edit stocks (%1)"), self:symbolsText()), function() self:editSymbols() end),
             item(T(_("Weather location (%1)"), self:location().name), function() self:editLocation() end),
             item(self:powerSave() and _("Wi-Fi: off between updates ✓") or _("Wi-Fi: stays on"), function()
@@ -2254,7 +2335,8 @@ end
 function Dash:buildPage()
     local rail_w = px(176)
     local margin = px(36)
-    local cw = W - rail_w - px(4) - 2 * margin
+    local always = self:tabBarAlwaysShown()
+    local cw = W - (always and rail_w + px(4) or 0) - 2 * margin
     local tab = self.tab
 
     local titles = {
@@ -2293,15 +2375,42 @@ function Dash:buildPage()
         align = "left",
         VerticalSpan:new{ width = top_pad }, header, VerticalSpan:new{ width = gap }, page,
     }
-    return FrameContainer:new{
+    local row = HorizontalGroup:new{ align = "top" }
+    self.rail_widget = nil
+    if always then
+        self.rail_widget = self:buildRail(rail_w)
+        table.insert(row, self.rail_widget)
+        table.insert(row, vrule(H, px(4), BLACK))
+    end
+    table.insert(row, HorizontalSpan:new{ width = margin })
+    table.insert(row, content)
+    row:resetLayout()
+    local frame = FrameContainer:new{
         width = W, height = H, padding = 0, bordersize = 0, background = WHITE,
-        HorizontalGroup:new{
-            align = "top",
-            self:buildRail(rail_w),
-            vrule(H, px(4), BLACK),
-            HorizontalSpan:new{ width = margin },
-            content,
-        },
+        row,
+    }
+    if always then return frame end
+    local overlay
+    if self.rail_open then
+        self.rail_widget = self:buildRail(rail_w)
+        overlay = HorizontalGroup:new{
+            align = "top", self.rail_widget, vrule(H, px(4), BLACK),
+        }
+    else
+        overlay = LeftContainer:new{
+            dimen = Geom:new{ w = px(28), h = H },
+            tappable(FrameContainer:new{
+                padding = 0, bordersize = px(1), background = SHADE,
+                CenterContainer:new{
+                    dimen = Geom:new{ w = px(26), h = px(94) },
+                    text("›", 36, { style = "b" }),
+                },
+            }, function() self:showRail() end),
+        }
+    end
+    return OverlapGroup:new{
+        dimen = Geom:new{ w = W, h = H }, allow_mirroring = false,
+        frame, overlay,
     }
 end
 

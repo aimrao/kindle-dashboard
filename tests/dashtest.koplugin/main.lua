@@ -3,6 +3,8 @@
 -- and restores the original screen rotation on close. Saves a screenshot per step.
 local UIManager = require("ui/uimanager")
 local Device = require("device")
+local Event = require("ui/event")
+local Geom = require("ui/geometry")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local logger = require("logger")
 local time = require("ui/time")
@@ -20,25 +22,41 @@ function Test:init()
     local original_rotation = Screen:getRotationMode()
     local original_sleep_screen = G_reader_settings:readSetting("screensaver_type")
     local naps = {}
-    local t = 0
+    local steps = {}
 
     local function shot(name)
         UIManager:forceRePaint()
         Device.screen:shot(out .. "/" .. name .. ".png")
     end
     local function step(delay, label, fn)
-        t = t + delay
-        UIManager:scheduleIn(t, function()
-            local ok, err = pcall(fn)
-            if ok then
-                logger.info("DASHTEST ok", label)
-            else
-                failures = failures + 1
-                logger.err("DASHTEST FAIL", label, err)
-            end
-        end)
+        table.insert(steps, { delay = delay, label = label, run = fn })
     end
     local function dash() return ui.kindledash end
+    local function gesture(kind, x, y, direction)
+        UIManager:forceRePaint()
+        return dash().view:handleEvent(Event:new("Gesture", {
+            ges = kind, pos = Geom:new{ x = x, y = y, w = 0, h = 0 }, direction = direction,
+        }))
+    end
+    local function queued(action)
+        for _, task in ipairs(UIManager._task_queue) do
+            if task.action == action then return true end
+        end
+        return false
+    end
+    local function content_width()
+        local width
+        local build = dash().buildHeader
+        dash().buildHeader = function(self, w, ...)
+            width = w
+            return build(self, w, ...)
+        end
+        local ok, err = pcall(dash().redraw, dash(), "ui")
+        dash().buildHeader = build
+        assert(ok, err)
+        return width
+    end
+    local hidden_width, rail_timer
     -- Naps shorter than 15 s are skipped, so wait out the end of a minute before forcing one.
     local function wait_past_minute()
         local left = 60 - os.time() % 60
@@ -51,6 +69,15 @@ function Test:init()
     end)
     step(0.2, "landscape while open", function()
         assert(Screen:getWidth() > Screen:getHeight(), "screen is not landscape")
+        assert(not dash():tabBarAlwaysShown() and not dash().rail_open, "tab bar should default to hidden")
+        hidden_width = content_width()
+        assert(not dash().rail_widget, "hidden mode built a permanent rail")
+        dash():setTabBar("always")
+        local scale = Screen:getWidth() / 1448
+        assert(hidden_width - content_width() == math.floor(176 * scale + 0.5) + math.floor(4 * scale + 0.5),
+            "hidden layout did not reclaim the rail width")
+        assert(dash().rail_widget, "always-shown rail missing")
+        dash():setTabBar("hidden")
         local m = tonumber(os.getenv("DASHTEST_MONTH") or "")
         if m then dash().month_offset = m end
     end)
@@ -67,13 +94,17 @@ function Test:init()
         assert(key == today and days[1].date == today and #days == 2, "forecast should skip yesterday")
     end)
     step(0.1, "air quality and currency pair fetched", function()
-        assert(dash():symbolsText() == "IBM, GTLB, SNDK, USD/INR", "symbols shown as " .. dash():symbolsText())
+        local empty = os.getenv("DASHTEST_EMPTY") == "1"
+        local expected = empty and "IBM, GTLB, SNDK" or "IBM, GTLB, SNDK, USD/INR"
+        assert(dash():symbolsText() == expected, "symbols shown as " .. dash():symbolsText())
         if not dash():get("weather") then logger.warn("DASHTEST offline? skipping network checks"); return end
         local air = dash():get("air")
         assert(air and type(air.aqi) == "number" and air.category, "air quality missing after weather update")
         local items = (dash():get("stocks") or {}).items or {}
         local fx = items[4]
-        assert(fx and fx.symbol == "USDINR=X" and fx.label == "USD/INR", "USD/INR not fetched as a currency pair")
+        if not empty then
+            assert(fx and fx.symbol == "USDINR=X" and fx.label == "USD/INR", "USD/INR not fetched as a currency pair")
+        end
     end)
     local n = 2
     for _, tab in ipairs({ "calendar", "tasks", "stocks", "weather", "notes" }) do
@@ -116,6 +147,97 @@ function Test:init()
         UIManager:close(UIManager._window_stack[#UIManager._window_stack].widget)
         if #dash():tasks() > 0 then dash():toggleTask(1) end
     end)
+    step(0.2, "edge swipe reveals an in-page rail", function()
+        dash():switchTab("today")
+        local view = dash().view
+        local windows = #UIManager._window_stack
+        dash().last_touch = 0
+        gesture("swipe", 1, 200, "east")
+        assert(dash().rail_open and dash().rail_widget, "edge swipe did not reveal rail")
+        assert(dash().view == view and #UIManager._window_stack == windows, "rail opened another window")
+        assert(dash().last_touch >= os.time() - 1, "swipe did not mark activity")
+        rail_timer = dash().rail_task
+        assert(queued(rail_timer), "auto-hide timer not scheduled")
+        assert(content_width() == hidden_width, "overlay narrowed the page")
+        shot("tabs-overlay")
+    end)
+    step(0.2, "rail survives minute, full and midnight redraws", function()
+        dash():onTick()
+        assert(dash().rail_open and dash().rail_task == rail_timer, "minute tick lost rail state")
+        dash().ticks = 29
+        dash():onTick()
+        assert(dash().rail_open and dash().rail_task == rail_timer, "full tick lost rail state")
+        dash().today_key = "yesterday"
+        dash():onTick()
+        assert(dash().rail_open and dash().rail_task == rail_timer, "midnight redraw lost rail state")
+        shot("tabs-overlay-after-ticks")
+    end)
+    step(0.2, "outside tap closes without activating the page", function()
+        -- Tap exactly on the underlying gear: it must dismiss only the overlay.
+        local windows = #UIManager._window_stack
+        gesture("tap", Screen:getWidth() - 50, 45)
+        assert(not dash().rail_open and not queued(rail_timer), "outside tap left rail or timer open")
+        assert(#UIManager._window_stack == windows, "outside tap reached the page beneath the rail")
+    end)
+    step(0.2, "handle and rail selection consume taps", function()
+        dash().last_touch = 0
+        gesture("tap", 10, Screen:getHeight() / 2)
+        assert(dash().rail_open, "handle did not reveal rail")
+        assert(dash().last_touch >= os.time() - 1, "tap did not mark activity")
+        rail_timer = dash().rail_task
+        gesture("tap", 50, Screen:getHeight() / 4)
+        assert(dash().tab == "calendar" and not dash().rail_open, "rail selection did not switch and close")
+        assert(not queued(rail_timer), "selection left auto-hide scheduled")
+        dash():showRail()
+        rail_timer = dash().rail_task
+        gesture("tap", 50, Screen:getHeight() / 4)
+        assert(not dash().rail_open and not queued(rail_timer), "selected-tab tap should also close rail")
+    end)
+    step(0.2, "horizontal swipes navigate tabs, not calendar months", function()
+        dash().month_offset = 3
+        gesture("swipe", 400, 400, "west")
+        assert(dash().tab == "tasks", "left swipe did not select next tab")
+        gesture("swipe", 400, 400, "east")
+        assert(dash().tab == "calendar" and dash().month_offset == 0, "right swipe did not select previous tab")
+        dash().month_offset = 3
+        gesture("swipe", 400, 400, "north")
+        assert(dash().tab == "calendar" and dash().month_offset == 3, "vertical swipe changed tab/month")
+        gesture("tap", Screen:getWidth() - 60, 155)
+        assert(dash().tab == "calendar" and dash().month_offset == 4, "calendar next-month arrow failed")
+        gesture("tap", Screen:getWidth() - 117, 155)
+        assert(dash().tab == "calendar" and dash().month_offset == 3, "calendar previous-month arrow failed")
+        dash():switchTab("today")
+        gesture("swipe", 400, 400, "east")
+        assert(dash().tab == "notes", "previous tab did not wrap")
+        gesture("swipe", 400, 400, "west")
+        assert(dash().tab == "today", "next tab did not wrap")
+    end)
+    step(0.2, "always-shown mode cancels transient rail", function()
+        dash():showRail()
+        rail_timer = dash().rail_task
+        dash():setTabBar("always")
+        assert(not dash().rail_open and not queued(rail_timer), "mode change left transient rail/timer")
+        gesture("swipe", 1, 200, "west")
+        assert(dash().tab == "calendar" and not dash().rail_open, "always-shown swipe failed")
+        gesture("tap", 50, Screen:getHeight() / 4)
+        assert(dash().rail_widget and not dash().rail_open, "permanent rail was hidden")
+        shot("tabs-always-shown")
+        dash():setTabBar("hidden")
+        dash():showRail()
+        rail_timer = dash().rail_task
+    end)
+    step(10.3, "rail auto-hides after ten seconds", function()
+        assert(not dash().rail_open and not dash().rail_task and not queued(rail_timer), "auto-hide failed")
+        assert(content_width() == hidden_width, "auto-hide changed full-width layout")
+    end)
+    step(0.2, "suspend closes rail and cancels timer", function()
+        dash():showRail()
+        rail_timer = dash().rail_task
+        dash():onSuspend()
+        assert(not dash().rail_open and not dash().rail_widget and not queued(rail_timer), "suspend retained rail/timer")
+        dash():onResume()
+        assert(not dash().rail_open, "resume reopened transient rail")
+    end)
     step(1, "phone editing starts", function()
         dash():showPhoneEdit()
         assert(dash().phone and dash().phone.url, "phone server did not start")
@@ -149,8 +271,13 @@ function Test:init()
         assert(not dash():quietNight(night), "sleep off: nights should keep updating")
     end)
     step(0.1, "sleep mode schedules a nap", function()
+        wait_past_minute()
         dash().nap_fn = function(seconds) table.insert(naps, seconds); return seconds end
         dash():setSleepMode("deep")
+        dash():showRail()
+        dash().last_touch = 0
+        assert(dash():napBlocker() == "tab bar open", "transient rail did not block napping")
+        dash():setTabBar("always")
         dash():switchTab("today")
         dash().last_touch = 0
         dash():maybeNap()
@@ -158,7 +285,11 @@ function Test:init()
     end)
     step(4, "night screen or day nap", function()
         if dash().asleep_until then shot((n + 1) .. "b-sleeping") end
-        if #naps == 0 then dash().last_touch = 0; dash():maybeNap() end -- day: too close to the minute, retry
+        if #naps == 0 then
+            wait_past_minute()
+            dash().last_touch = 0
+            dash():maybeNap()
+        end
     end)
     step(5, "nap happened", function()
         assert(#naps >= 1, "no nap happened (blocker: " .. tostring(dash().nap_blocker) .. ")")
@@ -212,6 +343,7 @@ function Test:init()
         dash():maybeNap()
         assert(dash().nap_blocker == "off", "sleep off should block naps")
         dash().nap_fn = nil
+        dash():setTabBar("hidden")
     end)
     step(1, "flip screen", function()
         dash():flip()
@@ -219,9 +351,15 @@ function Test:init()
         shot((n + 2) .. "-flipped")
         dash():flip()
     end)
-    step(1, "close dashboard", function()
-        dash():close()
+    step(1, "hold closes dashboard without reaching underlying task", function()
+        dash():switchTab("tasks")
+        local windows = #UIManager._window_stack
+        dash():showRail()
+        rail_timer = dash().rail_task
+        gesture("hold", Screen:getWidth() / 2, 200)
         assert(dash().view == nil, "dashboard still open after close")
+        assert(not dash().rail_open and not queued(rail_timer), "close retained rail/timer")
+        assert(#UIManager._window_stack == windows - 1, "hold reached a page handler")
     end)
     step(1, "rotation restored", function()
         assert(Screen:getRotationMode() == original_rotation,
@@ -236,6 +374,22 @@ function Test:init()
         f:close()
         UIManager:quit()
     end)
+    -- Use relative delays: waiting for a minute boundary must not collapse later steps into one tick.
+    local function run_step(i)
+        local s = steps[i]
+        if not s then return end
+        UIManager:scheduleIn(s.delay, function()
+            local ok, err = pcall(s.run)
+            if ok then
+                logger.info("DASHTEST ok", s.label)
+            else
+                failures = failures + 1
+                logger.err("DASHTEST FAIL", s.label, err)
+            end
+            run_step(i + 1)
+        end)
+    end
+    run_step(1)
 end
 
 return Test
